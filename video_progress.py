@@ -15,7 +15,7 @@ def fingerprint(value):
     return hashlib.sha256(json.dumps(value,sort_keys=True,ensure_ascii=False,allow_nan=False,separators=(',',':')).encode()).hexdigest()
 
 
-def source_fingerprint(video,images,audio=None):
+def source_fingerprint(video,images,audio=None,*,embedded_audio=False):
     from . import video as adapter
     hasher=hashlib.sha256()
     def tensor(value):
@@ -27,13 +27,42 @@ def source_fingerprint(video,images,audio=None):
                 core.interrupted()
                 import torch
                 hasher.update(flat[offset:offset+65536].cpu().contiguous().view(torch.uint8).numpy().tobytes())
-    def source(item):
+    def audio_bytes(value, marker):
+        if not isinstance(value,dict) or type(value.get('sample_rate')) is not int:
+            raise core.StrataError('Connect AUDIO with waveform and integer sample_rate')
+        waveform=value.get('waveform')
+        if (not 8000<=value['sample_rate']<=192000 or not hasattr(waveform,'shape')
+                or len(waveform.shape)!=3 or waveform.shape[0]!=1
+                or not 1<=waveform.shape[1]<=8 or waveform.shape[-1]<1):
+            raise core.StrataError('AUDIO requires one batch, 1–8 channels and 8–192 kHz')
+        hasher.update(marker)
+        hasher.update(str(value['sample_rate']).encode())
+        if hasattr(waveform,'detach'):
+            tensor(waveform)
+        else:
+            import numpy as np
+            if not isinstance(waveform,np.ndarray) or waveform.dtype.kind not in 'biuf':
+                raise core.StrataError('AUDIO waveform must contain real numeric samples')
+            hasher.update(str(tuple(waveform.shape)).encode())
+            hasher.update(str(waveform.dtype).encode())
+            for channel in waveform[0]:
+                for offset in range(0,channel.size,65536):
+                    core.interrupted()
+                    hasher.update(np.ascontiguousarray(channel[offset:offset+65536]).tobytes())
+    def source(item,with_audio=False):
         name=adapter.official_type(item);hasher.update(name.encode())
         if name=='VideoFromList':
-            for child in item.videos:source(child)
+            override = with_audio and item.complete_audio is not None
+            if override:
+                audio_bytes(item.complete_audio,b'composite-audio')
+            # File payloads already include their own track; the override
+            # takes precedence over any separately supplied child waveform.
+            for child in item.videos:source(child,with_audio and not override)
         elif name=='VideoFromComponents':
             components=item.get_components();hasher.update(str(components.frame_rate).encode());tensor(components.images)
             if getattr(components,'alpha',None) is not None:tensor(components.alpha)
+            if with_audio and getattr(components,'audio',None) is not None:
+                audio_bytes(components.audio,b'component-audio')
         else:
             state,crop,local=adapter.file_source(item)
             hasher.update(fingerprint({k:v for k,v in state.items() if isinstance(v,(str,int,float,bool,type(None)))}).encode())
@@ -47,10 +76,9 @@ def source_fingerprint(video,images,audio=None):
                 try:
                     for offset in range(0,len(buffer),4*1024**2):core.interrupted();hasher.update(buffer[offset:offset+4*1024**2])
                 finally:buffer.release()
-    if video is not None:source(video)
+    if video is not None:source(video,embedded_audio)
     else:tensor(images)
-    if audio is not None:
-        hasher.update(str(audio.get('sample_rate')).encode());tensor(audio['waveform'])
+    if audio is not None:audio_bytes(audio,b'provided-audio')
     return hasher.hexdigest()
 
 

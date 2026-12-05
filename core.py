@@ -896,7 +896,8 @@ def _generate(connection, requests, continuation=None, max_followups=32, capabil
                 if any(isinstance(m.get('content'), list) for m in request['messages']) and not status['vision']['enabled']:
                     raise StrataError('Enable the bundled vision encoder in this profile')
                 result = stage_cache.get(request) if stage_cache is not None else None
-                if result is None:
+                cached = result is not None
+                if not cached:
                     try:
                         result = client.request('/v1/chat/completions', request, check=check)
                     except StructuredServiceError as error:
@@ -922,7 +923,7 @@ def _generate(connection, requests, continuation=None, max_followups=32, capabil
                     raise StrataError('Malformed chat completion: text/reasoning/usage types')
                 if not text:
                     raise StrataError('Model returned no final answer; increase max_tokens or reduce reasoning effort')
-                if stage_cache is not None:stage_cache.record(request,result)
+                if stage_cache is not None and not cached:stage_cache.record(request,result)
                 answers.append((text, reasoning, json.dumps(usage, ensure_ascii=False)))
                 if not pending and continuation is not None:
                     check()

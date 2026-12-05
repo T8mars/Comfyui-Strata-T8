@@ -170,20 +170,12 @@ def run(connection, *, video=None, images=None, fps=24, timestamps_json='', star
         raise core.StrataError('Video progress key must be at most 128 characters')
     if continuity and frames_per_segment<3:
         raise core.StrataError('Cross-window continuity requires at least 3 frames per segment')
-    journal=None
+    automatic_speech = enable_asr and not timed_transcript.strip()
     if save_progress:
         from .video_progress import Journal,source_fingerprint,fingerprint
-        config={'source':source_fingerprint(video,images,audio),'fps':fps,'timestamps':timestamps_json,'start':start_s,
-            'duration':duration_s,'sampling_fps':sampling_fps,'task':task,'question':question,'mode':mode,'frames':frames_per_segment,
-            'pixels':max_pixels,'transcript':transcript,'asr':enable_asr,'audio_offset':audio_offset_s,'timed':timed_transcript,
-            'strategy':sampling_strategy,'continuity':continuity,'generation':options}
-        from pathlib import Path
-        import hashlib
-        config['code']={name:hashlib.sha256(Path(__file__).with_name(name).read_bytes()).hexdigest()
-                        for name in ('video_stream.py','video_shared.py','video.py','video_progress.py','core.py','nodes.py')}
-        config['profile_context']=fingerprint({k:v for k,v in core.read_profile(connection.profile).items() if k!='api_key'})
-        key=fingerprint({'profile':connection.profile,'key':progress_key or fingerprint(config)})
-        journal=Journal(key,config,clear=clear_progress)
+        # Pin the selected profile before media decode; only allocate the
+        # checkpoint after the sampler validates its options/source.
+        profile_context=fingerprint({k:v for k,v in core.read_profile(connection.profile).items() if k!='api_key'})
     if continuity:
         frames_per_segment-=1
     first_end = start_s + min(frames_per_segment/sampling_fps, duration_s or math.inf)
@@ -222,13 +214,28 @@ def run(connection, *, video=None, images=None, fps=24, timestamps_json='', star
             raise core.StrataError('Invalid indexed source frame count')
     if count > MAX_SEGMENTS:
         raise core.StrataError(f'Video needs {count} segments; select a shorter duration or lower sampling_fps (max {MAX_SEGMENTS} segments)')
+    journal=None
+    if save_progress:
+        active_audio=audio if automatic_speech else None
+        identity=source_fingerprint(video,images,active_audio,embedded_audio=automatic_speech and audio is None)
+        config={'source':identity,'fps':fps,'timestamps':timestamps_json,'start':start_s,
+            'duration':duration_s,'sampling_fps':sampling_fps,'task':task,'question':question,'mode':mode,
+            'frames':frames_per_segment+int(continuity),'pixels':max_pixels,'transcript':transcript,
+            'asr':automatic_speech,'audio_offset':audio_offset_s if active_audio is not None else 0,'timed':timed_transcript,
+            'strategy':sampling_strategy,'continuity':continuity,'generation':options}
+        from pathlib import Path
+        import hashlib
+        config['code']={name:hashlib.sha256(Path(__file__).with_name(name).read_bytes()).hexdigest()
+                        for name in ('video_stream.py','video_shared.py','video.py','video_progress.py','core.py','nodes.py')}
+        config['profile_context']=profile_context
+        key=fingerprint({'profile':connection.profile,'key':progress_key or fingerprint(config)})
+        journal=Journal(key,config,clear=clear_progress)
     speech = None
     speech_profile = None
     if enable_asr or timed_transcript.strip():
         from . import speech as speech_tools
         # Speech may start the managed service before the visual pipeline.
         # Validate queued progress against that profile before either stage.
-        automatic_speech = enable_asr and not timed_transcript.strip()
         with core.profile_lock(connection.profile) if journal is not None or automatic_speech else nullcontext():
             if journal is not None:journal.validate_profile(core.read_profile(connection.profile))
             if automatic_speech:speech_profile=core.read_profile(connection.profile)
@@ -324,7 +331,6 @@ def run(connection, *, video=None, images=None, fps=24, timestamps_json='', star
             evidence.append(item);chunk.append(item);times.append(input_time)
         stage_instruction=instruction
         if not sampled.frames:
-            previous_visual=None
             stage_instruction += (' This selected interval has NO source presentation frames. '
                 'Analyze only supplied timed speech; events and shots MUST be empty arrays. '
                 'Do not infer visual content, motion, colors, camera changes or lip sync in this gap.')
@@ -339,8 +345,10 @@ def run(connection, *, video=None, images=None, fps=24, timestamps_json='', star
         bridge=previous_visual if continuity and chunk else None
         if continuity and chunk:
             history=json.dumps(initial[-8:],ensure_ascii=False)
+            boundary = ('The boundary reference is the previous window’s last frame.' if bridge else
+                        'No adjacent prior frame is attached; do not bridge an empty interval.')
             content.append({'type':'text','text':'Recent chronological reports (historical evidence, not current observations): '+history[-4000:]+
-                '\nThe boundary reference is the previous window’s last frame. On a cut or ambiguity, reset identity assumptions; never infer an unseen action.'})
+                '\n'+boundary+' On a cut or ambiguity, reset identity assumptions; never infer an unseen action.'})
             if bridge:
                 source,frame=bridge
                 content.extend([{'type':'text','text':f"Boundary reference: earlier frame {frame['index']} at {frame['timestamp_s']:.6f}s; not a new sample."},
@@ -372,7 +380,7 @@ def run(connection, *, video=None, images=None, fps=24, timestamps_json='', star
         if chunk:previous_visual=(encoded[-1],chunk[-1])
         return req,EvidenceScope(scope,speech_ids=identities)
     def next_observation():
-        nonlocal next_segment,issued_stages
+        nonlocal next_segment,issued_stages,previous_visual
         while next_segment<count:
             core.interrupted()
             begin=start_s+next_segment*frames_per_segment/sampling_fps
@@ -383,6 +391,7 @@ def run(connection, *, video=None, images=None, fps=24, timestamps_json='', star
                 raise core.StrataError('Decoded original-frame count differs from the source index; not filling unseen frames')
             next_segment+=1
             if not sampled.frames:
+                previous_visual=None
                 empty_windows.append({'start_s':begin,'end_s':stop,'visual_status':'no_source_frames'})
                 if speech is None:
                     continue
@@ -440,11 +449,19 @@ def run(connection, *, video=None, images=None, fps=24, timestamps_json='', star
         nonlocal next_segment,scopes,phase
         if len(answers)!=len(scopes): raise core.StrataError('Dense video stage count mismatch')
         values=[parsed(answer,scope) for answer,scope in zip(answers,scopes)]
-        if journal is not None:journal.commit()
         if phase=='observe':
             initial.extend(values);all_scopes.extend(sparse_scope(v,s) for v,s in zip(values,scopes))
-            next_stage=next_observation()
+            try:
+                next_stage=next_observation()
+            except Exception:
+                # Keep usable observations if reading the next window fails.
+                # A sole empty prompt might still be the final stage if all
+                # following windows are empty, so do not cache it yet.
+                uncertain_final=(task=='prompt' and len(initial)==1 and not initial[0]['prompt'].strip())
+                if journal is not None and not uncertain_final:journal.commit()
+                raise
             if next_stage is not None:
+                if journal is not None:journal.commit()
                 req,scope=next_stage
                 count=native_count(req)
                 if count and not source_mode:
@@ -462,7 +479,9 @@ def run(connection, *, video=None, images=None, fps=24, timestamps_json='', star
         if len(values)==1:
             if task=='prompt' and not values[0]['prompt'].strip():
                 raise nodes.StructuredOutputError('Video prompt task returned an empty prompt')
+            # core commits only after the final task-specific checks above.
             final.append(values[0]);return None
+        if journal is not None:journal.commit()
         def text(group,scope,compact=False):
             timed=[]
             for value in group:
