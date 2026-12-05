@@ -8,6 +8,8 @@ from contextlib import nullcontext
 from . import core
 
 MAX_SEGMENTS = 256
+MAX_MERGE_BYTES = 12000
+MAX_REQUEST_BATCH = 64
 
 
 class EvidenceScope(dict):
@@ -32,11 +34,23 @@ def event_bounds(start, end, first_pts, last_pts, speech_boundaries=()):
     return min(last_pts,max(first_pts,start)),min(last_pts,max(first_pts,end))
 
 
+def excerpt(text, limit):
+    encoded=text.encode('utf-8')
+    return text if len(encoded)<=limit else encoded[:limit-3].decode('utf-8','ignore')+'…'
+
+
+def compact_speech_cue(cue):
+    """Bound the repeated synthesis text without changing the source transcript."""
+    text=excerpt(cue['text'],200)
+    result={key:cue[key] for key in ('id','start_s','end_s','overlap_start_s','overlap_end_s','timing_method')}
+    result['text']=text
+    if text!=cue['text']:result['excerpt']=True
+    if cue.get('requires_review') is True:result['requires_review']=True
+    return result
+
+
 def compact_merge(values, scopes):
     """Keep bounded merge excerpts; the returned per-window evidence stays intact."""
-    def excerpt(text, limit):
-        return (text if len(text.encode('utf-8'))<=limit else
-                text.encode('utf-8')[:limit-3].decode('utf-8','ignore')+'…')
     records=[]; cited={}
     for value,scope in zip(values,scopes):
         events=sorted(value['events'],key=lambda e:(e['start_s'],e['end_s']))
@@ -361,6 +375,13 @@ def run(connection, *, video=None, images=None, fps=24, timestamps_json='', star
         if not cited and scope: cited={min(scope),max(scope)}
         return EvidenceScope({i:scope[i] for i in sorted(cited)},speech_ids=dialogue_ids(scope))
     all_scopes=[]
+    merge_queue, merge_values, merge_scopes=[], [], []
+    def next_merge_batch():
+        nonlocal scopes
+        batch=merge_queue[:MAX_REQUEST_BATCH]
+        del merge_queue[:MAX_REQUEST_BATCH]
+        scopes=[scope for _,scope in batch]
+        return [request for request,_ in batch]
     def continuation(answers,status):
         nonlocal next_segment,scopes,phase
         if len(answers)!=len(scopes): raise core.StrataError('Dense video stage count mismatch')
@@ -373,6 +394,13 @@ def run(connection, *, video=None, images=None, fps=24, timestamps_json='', star
                 req,scope=next_stage;scopes=[scope]
                 return [req]
             values=list(initial);scopes=list(all_scopes);phase='merge'
+        else:
+            # Finish the whole reduction level before constructing another.
+            # Each request batch stays within the shared 64-request validator.
+            merge_values.extend(values);merge_scopes.extend(scopes)
+            if merge_queue:return next_merge_batch()
+            values,scopes=list(merge_values),list(merge_scopes)
+            merge_values.clear();merge_scopes.clear()
         if len(values)==1:
             if task=='prompt' and not values[0]['prompt'].strip():
                 raise nodes.StructuredOutputError('Video prompt task returned an empty prompt')
@@ -392,34 +420,34 @@ def run(connection, *, video=None, images=None, fps=24, timestamps_json='', star
             if compact:
                 value['merge_note']='These are excerpts only; full window reports are retained separately. Do not fill gaps.'
             if speech is not None:
+                cues=[speech_cues[identity] for identity in sorted(dialogue_ids(scope),
+                      key=lambda identity:(speech_cues[identity]['start_s'],speech_cues[identity]['end_s'],identity))]
                 value['speech_evidence']={'status':speech['status'],'timing_precision':speech.get('timing_precision','segment'),
-                    'cues':[speech_cues[identity] for identity in sorted(dialogue_ids(scope),
-                        key=lambda identity:(speech_cues[identity]['start_s'],speech_cues[identity]['end_s'],identity))]}
+                    'cues':[compact_speech_cue(cue) for cue in cues] if compact else cues}
             return json.dumps(value,ensure_ascii=False)
         groups=[];group=[];scope=EvidenceScope()
         for value,stage_scope in zip(values,scopes):
             stage_scope=sparse_scope(value,stage_scope)
             candidate=group+[value];candidate_scope=EvidenceScope({**scope,**stage_scope},
                 speech_ids=dialogue_ids(scope)|dialogue_ids(stage_scope))
-            if group and (len(candidate)>4 or len(text(candidate,candidate_scope).encode())>12000):
+            if group and (len(candidate)>4 or len(text(candidate,candidate_scope).encode())>MAX_MERGE_BYTES):
                 groups.append((group,scope));group=[value];scope=EvidenceScope(stage_scope,speech_ids=dialogue_ids(stage_scope))
             else:group=candidate;scope=candidate_scope
         if group:groups.append((group,scope))
         compact=False
-        if len(groups)>=len(values):
-            # Verbose intermediate answers can leave no pair below the input
-            # cap. Use a bounded, disclosed view instead of stopping after
-            # all frames have already been analyzed.
+        if (len(groups)>(len(values)+1)//2 or
+                any(len(text(group,scope).encode())>MAX_MERGE_BYTES for group,scope in groups)):
+            # A greedy round can leave oversize singletons or only merge one
+            # pair. Compact enough windows to keep reduction bounded.
             groups=[compact_merge(values[i:i+2],scopes[i:i+2]) for i in range(0,len(values),2)]
             compact=True
-        requests=[]
         for group,scope in groups:
             prompt=text(group,scope,compact=compact)
-            if len(prompt.encode())>12000:raise core.StrataError('Dense video summary exceeds the merge budget')
+            if len(prompt.encode())>MAX_MERGE_BYTES:raise core.StrataError('Dense video summary exceeds the merge budget')
             req=nodes.request(prompt,merge_instruction,**options)
             req['response_format']={'type':'json_schema','json_schema':{'name':'video_summary_full','schema':schema}}
-            requests.append(req)
-        scopes=[scope for _,scope in groups];return requests
+            merge_queue.append((req,scope))
+        return next_merge_batch()
     answers=core.generate_video_pipeline(connection,[first_req],continuation,
         capability_check=adapter.native_capability if mode=='native' else None,shorter_summary=shorter_summary,
         **({'expected_profile':speech_profile} if speech_profile is not None else {}),
