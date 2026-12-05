@@ -177,4 +177,6 @@ Python 3.10+；此前以运行包 0.1.39-t8.14 完成 ComfyUI 0.38.0 / 前端 1.
 
 将 [作者的单体 Q4_K_M GGUF](https://huggingface.co/OpenUncensored/Qwen4-35B-A3B-Uncensored-GGUF/tree/81a0b3d826fcfb27cdc3a04ee91df94218a451d7) 放到外置模型目录；图片和视频在同目录另放同版 BF16 `mmproj`。这些文件由 **Strata** 的设置页导入，不放进节点目录。连接节点使用 Strata API 的 `/v1/models` 返回的 ID，不使用文件名。
 
+外部模式以服务设置为准。托管模式选择包含现代引擎的运行包和外置模型目录，配置 JSON 设 `"vision": "cpu"`；仅需要实验性原生视频且已安装兼容组件时，再设 `"qwen4_temporal": true`（默认关闭）。切换此项会重新创建该节点拥有的服务，不会停止外部配置的服务。
+
 完整视频分析节点可选 `sampling_strategy=source` 按实际时间戳覆盖所选范围；`native` 仅由已启用兼容时序组件的服务提供，不能替代 `frames`。语音默认关闭；可在服务上设置独立的 Confucius4-R2T2 模型目录，也可传已有时标字幕。感谢 OpenUncensored、Strata 与 Confucius4-R2T2。

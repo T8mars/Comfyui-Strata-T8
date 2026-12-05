@@ -633,6 +633,34 @@ class OwnedProcesses(unittest.TestCase):
         (manager.root/'meta.json').write_text(json.dumps({'version': minimum, 'protocol_version': 1}), encoding='utf-8')
         return manager
 
+    def test_modern_managed_launch_uses_verified_entry_and_passes_explicit_temporal_flag(self):
+        manager=self.prepared_manager()
+        manager.profile.update(vision='cpu',qwen4_temporal=True)
+        known=manager.root/'tools/portable_modern_server.py'
+        known.touch()
+        configuration={'t8_runtime':'strata-0.2.26','managed_server_entry':'tools/portable_modern_server.py'}
+        (manager.dir/'service.json').write_text(json.dumps(configuration),encoding='utf8')
+        child=mock.Mock(pid=54321)
+        prepared=mock.Mock(returncode=0);prepared.poll.return_value=0
+        started=mock.Mock();started.create_time.return_value=321
+        client=mock.Mock()
+        def response(*args,**kw):
+            owner=json.loads(manager.state_path.read_bytes())
+            return {'service':'strata','protocol_version':1,'model':'fixture','instance_id':owner['instance'],
+                    'loaded':False,'vision':{'enabled':True},'activity':{'in_flight':0},'concurrency':{'serving':1},
+                    'processes':{key:dict(running=False,loaded=False,starting=False) for key in ('engine','vision')}}
+        client.request.side_effect=response
+        with mock.patch.object(core.socket,'socket'), mock.patch.object(core.subprocess,'Popen',side_effect=[prepared,child]) as popen, \
+                mock.patch('psutil.Process',return_value=started):
+            self.assertEqual(manager.ensure(client,check=lambda:None)['model'],'fixture')
+        first, second = [call.args[0] for call in popen.call_args_list]
+        self.assertIn('--qwen4-temporal',first)
+        self.assertEqual(Path(second[4]),known)
+        self.assertEqual(Path(json.loads(manager.state_path.read_bytes())['server']),known)
+        for field in ('../foreign.py','serve/server.py','tools/other.py'):
+            (manager.dir/'service.json').write_text(json.dumps(dict(configuration,managed_server_entry=field)))
+            with self.assertRaisesRegex(core.StrataError,'unknown or missing'):manager.prepared_server()
+
     def test_configuration_spawn_failure_closes_log(self):
         manager = self.prepared_manager()
         logs = []
@@ -685,6 +713,9 @@ class OwnedProcesses(unittest.TestCase):
         config, child = mock.Mock(), mock.Mock()
         config.poll.return_value, config.returncode = 0, 0
         child.pid = 123
+        (manager.root/'serve').mkdir()
+        (manager.root/'serve/server.py').touch()
+        (manager.dir/'service.json').write_text('{}',encoding='utf8')
         with mock.patch.object(core.socket, 'socket'), mock.patch.object(core.subprocess, 'Popen', side_effect=[config, child]), \
                 mock.patch('psutil.Process', side_effect=psutil.AccessDenied(123)):
             with self.assertRaises(psutil.AccessDenied): manager.ensure(mock.Mock(), check=lambda: None)

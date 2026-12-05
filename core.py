@@ -184,6 +184,9 @@ def normalize_profile(profile):
             raise StrataError(f'Invalid numeric profile value: {key}')
     if profile.get('vision', 'gpu') not in ('gpu', 'cpu', 'no'):
         raise StrataError('Vision mode must be gpu, cpu or no')
+    temporal = profile.get('qwen4_temporal',False)
+    if type(temporal) is not bool or (temporal and (profile['mode'] != 'managed' or profile.get('vision') != 'cpu')):
+        raise StrataError('Qwen4 temporal video requires a managed profile with CPU vision; external profiles use their server setting')
     # Extension fields must survive a strict JSON round trip without changing member names.
     try:
         pending, seen = [profile], set()
@@ -494,6 +497,8 @@ def service_lock(profile, check=interrupted):
 
 
 class Managed:
+    SERVER_ENTRIES = frozenset(('serve/server.py','tools/portable_modern_server.py'))
+
     def __init__(self, name, profile):
         self.name, self.profile = name, profile
         self.root = Path(profile['runtime']).expanduser().resolve()
@@ -523,6 +528,22 @@ class Managed:
             raise StrataError(f'Managed runtime version requires Strata-T8 {minimum} or newer; update the portable runtime first')
         return version
 
+    def prepared_server(self):
+        """Select a known local server script; a profile/config is not a command line."""
+        try:
+            config = json_loads((self.dir/'service.json').read_text(encoding='utf-8'))
+            modern = config.get('t8_runtime') is not None
+            expected = 'tools/portable_modern_server.py' if modern else 'serve/server.py'
+            entry = config.get('managed_server_entry', expected)
+            if entry != expected or (modern and config.get('t8_runtime') != 'strata-0.2.26'):
+                raise ValueError()
+            target = self.root/expected
+            if not target.is_file() or target.resolve() != target:
+                raise ValueError()
+            return target
+        except (OSError, AttributeError, TypeError, ValueError, StrataError):
+            raise StrataError('Managed configuration selected an unknown or missing Strata server') from None
+
     def owned(self):
         import psutil
         if not self.state_path.is_file():
@@ -538,7 +559,10 @@ class Managed:
         try:
             proc = psutil.Process(state['pid'])
             recorded_python = Path(state.get('python') or self.python).resolve()
-            server = Path(state.get('server') or recorded_python.parents[2]/'serve/server.py').resolve()
+            runtime = recorded_python.parents[2]
+            server = Path(state.get('server') or runtime/'serve/server.py').resolve()
+            if server not in {runtime/name for name in self.SERVER_ENTRIES}:
+                return None
             command = proc.cmdline()
             config = self.dir/'service.json'
             # The first script argument must be the owned server, not a path passed to another script.
@@ -601,6 +625,8 @@ class Managed:
         config_keys = ('runtime', 'data_dir', 'port', 'context', 'vision', 'api_key')
         startup = {key: self.profile.get(key) for key in config_keys}
         startup['runtime_version'] = self.runtime_version()
+        if self.profile.get('qwen4_temporal'):
+            startup['qwen4_temporal'] = True
         fingerprint = hashlib.sha256(json.dumps(startup, sort_keys=True).encode()).hexdigest()
         proc = self.owned()
         if proc is not None and json.loads(self.state_path.read_text(encoding='utf-8')).get('fingerprint') != fingerprint:
@@ -622,6 +648,8 @@ class Managed:
             config_cmd = [str(self.python), '-X', 'utf8', str(self.root/'tools/managed_config.py'),
                           '--data-dir', self.profile['data_dir'], '--output', str(self.dir/'service.json'),
                           '--vision', self.profile.get('vision', 'gpu'), '--context', str(self.profile.get('context', 32768))]
+            if self.profile.get('qwen4_temporal'):
+                config_cmd.append('--qwen4-temporal')
             flags = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
             log = open(self.dir/'service.log', 'ab', buffering=0)
             config = None
@@ -663,9 +691,10 @@ class Managed:
                 log.close()
             check()
             instance = uuid.uuid4().hex
+            launch_server = self.prepared_server()
             env = dict(os.environ, STRATA_API_KEY=self.profile['api_key'], STRATA_INSTANCE_ID=instance)
             with open(self.dir/'service.log', 'ab', buffering=0) as log:
-                child = subprocess.Popen([str(self.python), '-X', 'utf8', '-u', str(self.root/'serve/server.py'),
+                child = subprocess.Popen([str(self.python), '-X', 'utf8', '-u', str(launch_server),
                                          '--engine', 'strata', '--config', str(self.dir/'service.json'),
                                          '--port', str(self.profile.get('port', 8082))], cwd=self.root, env=env,
                                          stdin=subprocess.DEVNULL, stdout=log, stderr=log, creationflags=flags)
@@ -673,7 +702,7 @@ class Managed:
             try:
                 proc = psutil.Process(child.pid)
                 temp.write_text(json.dumps({'pid': child.pid, 'created': proc.create_time(), 'instance': instance,
-                                            'python': str(self.python), 'server': str(self.root/'serve/server.py'),
+                                            'python': str(self.python), 'server': str(launch_server),
                                             'fingerprint': fingerprint}), encoding='utf-8')
                 os.replace(temp, self.state_path)
             except BaseException:

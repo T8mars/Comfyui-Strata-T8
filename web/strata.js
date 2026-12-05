@@ -2,7 +2,7 @@ import { app } from "../../scripts/app.js";
 import { api } from "../../scripts/api.js";
 
 const defaults = {mode:"external",url:"http://127.0.0.1:8080",allow_lifecycle:false,same_gpu:false,
-    runtime:"",data_dir:"",port:8082,vision:"gpu",context:32768,timeout_s:1800,cleanup_timeout_s:90,
+    runtime:"",data_dir:"",port:8082,vision:"gpu",qwen4_temporal:false,context:32768,timeout_s:1800,cleanup_timeout_s:90,
     min_free_vram_mib:12288,min_free_ram_gib:60};
 async function request(path, body) {
     const response = await api.fetchApi(path, body ? {method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)} : {});
@@ -21,7 +21,7 @@ function renderPanel(container) {
     container.replaceChildren();
     container.style.cssText="padding:14px;overflow:auto;height:100%;box-sizing:border-box;font-size:13px;line-height:1.5";
     const title=document.createElement("h3"); title.textContent="Strata-T8"; container.append(title);
-    const note=document.createElement("p"); note.textContent="连接配置保存在本机。工作流只保存配置名称。托管模式使用独立运行包；每次推理结束后自动释放显存。"; container.append(note);
+    const note=document.createElement("p"); note.textContent="连接配置保存在本机。工作流只保存配置名称。托管模式使用独立运行包；每次推理结束后自动释放显存。OpenUncensored 使用 CPU 视觉，开启时序视频须在托管配置中设为 qwen4_temporal: true。"; container.append(note);
     const select=document.createElement("select"); const refresh=document.createElement("button"); refresh.textContent="刷新配置";
     select.setAttribute("aria-label","已有配置");
     const name=document.createElement("input"); name.value="default"; name.placeholder="配置名称";
