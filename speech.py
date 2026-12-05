@@ -205,6 +205,9 @@ def prepare(connection,*,video=None,audio=None,start_s=0,end_s=None,audio_offset
         device=settings.get('device','cpu')
         if device not in ('cpu','cuda') or (expected_device and 'device' not in settings):
             raise core.StrataError('Strata ASR settings are incompatible; check the configured ASR device')
+        offset_ms=settings.get('offset_ms',0)
+        if type(offset_ms) is not int or abs(offset_ms)>86400000:
+            raise core.StrataError('Invalid ASR timing correction from service settings')
         array,rate,clock=prepared if prepared is not None else extract_video_audio(video,start_s,end_s,settings)
         if array is None:
             return contract.transcript({'contract_version':1,'timeline':'input','status':'no_track','source':'confucius','cues':[],'audio':clock})
@@ -215,7 +218,9 @@ def prepare(connection,*,video=None,audio=None,start_s=0,end_s=None,audio_offset
         channel='mean' if prepared is None else settings.get('channel','mean')
         if channel not in ('mean','left','right'):raise core.StrataError('Invalid audio channel')
         if channel=='right' and array.shape[0]<2:raise core.StrataError('Selected right audio channel does not exist')
-        selected=array if channel=='mean' else array[1 if channel=='right' else 0]
+        # Match the service's mono input: opposite stereo phases may
+        # cancel exactly even when either original channel is nonzero.
+        selected=array.mean(axis=0) if channel=='mean' and array.shape[0]>1 else array[1 if channel=='right' else 0]
         if not np.any(selected):
             return contract.transcript({'contract_version':1,'timeline':'input','status':'silence','source':'confucius','cues':[],'audio':clock})
         if not capability.get('supported'):raise core.StrataError('Configure the optional ASR model/runtime in Strata Model Settings: '+', '.join(capability.get('missing',[])))
@@ -237,9 +242,6 @@ def prepare(connection,*,video=None,audio=None,start_s=0,end_s=None,audio_offset
         # The uploaded WAV is relative to this selection. Apply manual timing
         # correction on the original input clock, so a negative correction is
         # not prematurely clipped at the temporary WAV's zero timestamp.
-        offset_ms=settings.get('offset_ms',0)
-        if type(offset_ms) is not int or abs(offset_ms)>86400000:
-            raise core.StrataError('Invalid ASR timing correction from service settings')
         origin=start_s+offset_ms/1000
         shifted=[]
         for cue in result['cues']:

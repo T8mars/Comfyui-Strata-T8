@@ -169,20 +169,23 @@ class Journal:
         # same software/model can reuse progress; a software/config change cannot.
         # Construction happens before acquiring the profile/service lease. A
         # queued run must re-read stages (or a clear) committed while it waited.
-        if not self.bound:
-            # Clearing before the lease lets an older running task resurrect
-            # its stages. Defer until it has finished and this run owns the lease.
-            if self.clear_on_bind:
-                if self.path.is_symlink() or getattr(self.path,'is_junction',lambda:False)():
-                    raise core.StrataError('Linked video progress path')
-                self.path.unlink(missing_ok=True)
-                self.clear_on_bind=False
+        clearing=not self.bound and self.clear_on_bind
+        if not self.bound and not clearing:
             self._reload()
         cap=client.request('/v1/video/capabilities',check=check,timeout=5)
         signature=cap.get('runtime_context')
         if not isinstance(signature,str) or len(signature)!=64:raise core.StrataError('Saving progress requires a runtime with a video configuration fingerprint')
         context=fingerprint({'runtime':signature,'model':status['model'],'package':status.get('package_version')})
         if 'context' in self.value and self.value['context']!=context:raise core.StrataError('Model or runtime changed; clear saved progress or use a new progress key')
+        if clearing:
+            # The lease serializes this deletion with older jobs. Verify the
+            # replacement service first so a failed handshake cannot erase a
+            # recoverable journal.
+            check()
+            if self.path.is_symlink() or getattr(self.path,'is_junction',lambda:False)():
+                raise core.StrataError('Linked video progress path')
+            self.path.unlink(missing_ok=True)
+            self.clear_on_bind=False
         self.value['context']=context;self.bound=True
 
     def get(self,request):
