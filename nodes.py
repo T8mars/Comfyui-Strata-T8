@@ -675,6 +675,8 @@ class StrataVideoAnalyze(Base):
                             key=lambda identity:(speech_cues[identity]['start_s'],speech_cues[identity]['end_s'],identity))]
                     content['speech_evidence']={'status':speech['status'],'timing_precision':speech.get('timing_precision','segment'),
                         'cues':[video_stream.compact_speech_cue(cue) for cue in cues] if compact else cues}
+                    if scope.omitted_speech:
+                        content['speech_evidence']['omitted_cues']=scope.omitted_speech
                 return json.dumps(content,ensure_ascii=False)
             groups, compact = video_stream.ordered_merge_groups(parsed, stage_scopes, merge_content)
             requests = []

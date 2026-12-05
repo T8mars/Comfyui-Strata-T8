@@ -15,9 +15,10 @@ MAX_REQUEST_BATCH = 64
 
 class EvidenceScope(dict):
     """Visual evidence and independent speech IDs, including audio-only gaps."""
-    def __init__(self, *args, speech_ids=(), **kwargs):
+    def __init__(self, *args, speech_ids=(), omitted_speech=0, **kwargs):
         super().__init__(*args, **kwargs)
         self.speech_ids = set(speech_ids)
+        self.omitted_speech = omitted_speech
 
 
 def event_bounds(start, end, first_pts, last_pts, speech_boundaries=()):
@@ -65,9 +66,10 @@ def observation_dialogue(value, budget=8192):
     raise core.StrataError('Too many timed dialogue cues for one stage; shorten the speech window')
 
 
-def compact_merge(values, scopes):
+def compact_merge(values, scopes, *, cue_limit=None):
     """Keep bounded merge excerpts; the returned per-window evidence stays intact."""
-    records=[]; cited={}
+    records=[]; cited={}; selected_speech=set()
+    original_speech=set().union(*(scope.speech_ids for scope in scopes))
     for value,scope in zip(values,scopes):
         events=sorted(value['events'],key=lambda e:(e['start_s'],e['end_s']))
         if len(events)>6:
@@ -88,13 +90,26 @@ def compact_merge(values, scopes):
         if kept:
             entry['evidence_start_s']=kept[min(kept)]['timestamp_s']
             entry['evidence_end_s']=kept[max(kept)]['timestamp_s']
+        dialogue=value.get('dialogue',[])[:4]
+        if cue_limit is None:
+            selected=scope.speech_ids
+        else:
+            # Prefer IDs the model actually cited in the retained reports,
+            # then fill unused slots from that same window. Scope subsequent
+            # replies to the IDs actually supplied to the merge.
+            priority=dict.fromkeys(i for row in dialogue for i in row['cue_ids'] if i in scope.speech_ids)
+            for i in sorted(scope.speech_ids):
+                priority.setdefault(i,None)
+            selected=set(list(priority)[:cue_limit])
         if 'dialogue' in value:
-            entry['dialogue']=[{'cue_ids':x['cue_ids'],'observation':excerpt(x['observation'],120)}
-                               for x in value['dialogue'][:4]]
+            rows=[{'cue_ids':[i for i in row['cue_ids'] if i in selected],
+                   'observation':excerpt(row['observation'],120)} for row in dialogue]
+            entry['dialogue']=[row for row in rows if row['cue_ids']]
+        selected_speech.update(selected)
         records.append(entry)
         cited.update(kept)
     return records,EvidenceScope({i:cited[i] for i in sorted(cited)},
-                                 speech_ids=set().union(*(s.speech_ids for s in scopes)))
+        speech_ids=selected_speech,omitted_speech=len(original_speech-selected_speech))
 
 
 def shorter_summary(request):
@@ -130,7 +145,17 @@ def ordered_merge_groups(values, scopes, render):
     compact = (len(groups) > (len(values) + 1) // 2 or
                any(len(render(group, scope).encode('utf-8')) > MAX_MERGE_BYTES for group, scope in groups))
     if compact:
-        groups = [compact_merge(values[i:i+2], scopes[i:i+2]) for i in range(0, len(values), 2)]
+        groups = []
+        for i in range(0,len(values),2):
+            pair=values[i:i+2]
+            pair_scopes=scopes[i:i+2]
+            group, scope=compact_merge(pair,pair_scopes)
+            if scope.speech_ids and len(render(group,scope,compact=True).encode('utf-8'))>MAX_MERGE_BYTES:
+                for limit in (24,12,8,4,2,1,0):
+                    group, scope=compact_merge(pair,pair_scopes,cue_limit=limit)
+                    if len(render(group,scope,compact=True).encode('utf-8'))<=MAX_MERGE_BYTES:
+                        break
+            groups.append((group,scope))
     return groups, compact
 
 
@@ -501,6 +526,8 @@ def run(connection, *, video=None, images=None, fps=24, timestamps_json='', star
                       key=lambda identity:(speech_cues[identity]['start_s'],speech_cues[identity]['end_s'],identity))]
                 value['speech_evidence']={'status':speech['status'],'timing_precision':speech.get('timing_precision','segment'),
                     'cues':[compact_speech_cue(cue) for cue in cues] if compact else cues}
+                if scope.omitted_speech:
+                    value['speech_evidence']['omitted_cues']=scope.omitted_speech
             return json.dumps(value,ensure_ascii=False)
         groups, compact = ordered_merge_groups(values, [sparse_scope(v,s) for v,s in zip(values,scopes)], text)
         for group,scope in groups:

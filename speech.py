@@ -164,7 +164,15 @@ def prepare(connection,*,video=None,audio=None,start_s=0,end_s=None,audio_offset
         start_s=contract.number(start_s,'audio window start');end_s=contract.number(end_s,'audio window end')
     except ValueError as error:raise core.StrataError(str(error)) from error
     if start_s<0 or end_s<=start_s or end_s-start_s>3600 or end_s>86400:raise core.StrataError('Select a bounded speech window within one day')
-    pcm_budget(math.ceil((end_s-start_s)*16000-1e-8))
+    if audio is not None:
+        from . import video as adapter
+        offset=adapter.number(audio_offset_s,'audio_offset_s',low=-86400,high=86400)
+        # An explicit waveform needs no service settings to validate. Use
+        # its real sample rate/channel count and reject it before any lease.
+        array,rate=waveform_window(audio,start_s,end_s,offset)
+        clock={'status':'ready','clock':'provided_audio','audio_offset_s':offset}
+    else:
+        pcm_budget(math.ceil((end_s-start_s)*16000-1e-8))
     core.interrupted()
     profile=core.read_profile(connection.profile);client=core.Client(profile)
     manager=core.Managed(connection.profile,profile) if profile['mode']=='managed' else None
@@ -173,12 +181,7 @@ def prepare(connection,*,video=None,audio=None,start_s=0,end_s=None,audio_offset
             prepare_check=lambda: core.gpu_handoff(profile) if profile.get('same_gpu') else None) if manager else None
         response=client.request('/v1/asr/settings',check=core.interrupted)
         settings=response['settings']; capability=response['capabilities']
-        if audio is not None:
-            from . import video as adapter
-            offset=adapter.number(audio_offset_s,'audio_offset_s',low=-86400,high=86400)
-            array,rate=waveform_window(audio,start_s,end_s,offset)
-            clock={'status':'ready','clock':'provided_audio','audio_offset_s':offset}
-        else:
+        if audio is None:
             array,rate,clock=extract_video_audio(video,start_s,end_s,settings)
         if array is None:
             return contract.transcript({'contract_version':1,'timeline':'input','status':'no_track','source':'confucius','cues':[],'audio':clock})
@@ -210,14 +213,27 @@ def prepare(connection,*,video=None,audio=None,start_s=0,end_s=None,audio_offset
         if type(offset_ms) is not int or abs(offset_ms)>86400000:
             raise core.StrataError('Invalid ASR timing correction from service settings')
         origin=start_s+offset_ms/1000
-        result['cues']=[{**cue,'start_s':max(0,cue['start_s']+origin),'end_s':cue['end_s']+origin}
-                        for cue in result['cues'] if cue['end_s']+origin>0]
+        shifted=[]
+        for cue in result['cues']:
+            start,end=max(0,cue['start_s']+origin),min(86400,cue['end_s']+origin)
+            if start<end:
+                shifted.append({**cue,'start_s':start,'end_s':end})
+        result['cues']=shifted
         result['audio_mapping']=clock
         return contract.transcript(result)
 
 
 def srt(value):
-    def stamp(seconds):
-        milliseconds=round(seconds*1000);hours,remainder=divmod(milliseconds,3600000);minutes,remainder=divmod(remainder,60000);secs,ms=divmod(remainder,1000)
+    def stamp(milliseconds):
+        hours,remainder=divmod(milliseconds,3600000);minutes,remainder=divmod(remainder,60000);secs,ms=divmod(remainder,1000)
         return f'{hours:02}:{minutes:02}:{secs:02},{ms:03}'
-    return '\n\n'.join(f"{i+1}\n{stamp(cue['start_s'])} --> {stamp(cue['end_s'])}\n{cue['text']}" for i,cue in enumerate(contract.transcript(value)['cues']))
+    rows=[]
+    for i,cue in enumerate(contract.transcript(value)['cues'],1):
+        start,end=round(cue['start_s']*1000),round(cue['end_s']*1000)
+        # A positive floating-point interval can collapse on SRT's 1 ms
+        # grid. Keep a representable interval even at the end of the day.
+        if start==end:
+            if end<86400000:end+=1
+            else:start-=1
+        rows.append(f"{i}\n{stamp(start)} --> {stamp(end)}\n{cue['text']}")
+    return '\n\n'.join(rows)

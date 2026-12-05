@@ -200,7 +200,13 @@ def metadata_guard(source):
     """
     import av
     core.interrupted()
+    position = None
     try:
+        if isinstance(source, io.BytesIO):
+            # PyAV opens at the stream's current position. A previous decode
+            # can leave this reusable official VIDEO buffer at EOF.
+            position = source.tell()
+            source.seek(0)
         with av.open(source, mode='r', timeout=(10, 10),
                      options={'protocol_whitelist': 'file,pipe',
                               'format_whitelist': 'mov,matroska,webm,avi,flv,mpeg,mpegts,ogg,gif'}) as container:
@@ -217,8 +223,11 @@ def metadata_guard(source):
             if duration is None:
                 raise core.StrataError('VIDEO duration metadata is missing; export a bounded video file or use IMAGE with timestamps')
             duration = number(duration, 'source duration', high=86400, positive=True)
-    except (av.FFmpegError, OSError) as error:
+    except (av.FFmpegError, OSError, ValueError) as error:
         raise core.StrataError(f'VIDEO metadata could not be read: {error}') from None
+    finally:
+        if position is not None and not source.closed:
+            source.seek(position)
     core.interrupted()
     return duration
 
