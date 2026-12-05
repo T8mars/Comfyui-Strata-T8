@@ -97,9 +97,10 @@ class OwnershipRecovery(unittest.TestCase):
 
     def test_duplicate_config_options_cannot_identify_a_foreign_effective_config(self):
         manager=core.Managed('test',{'runtime':self.temp.name})
-        manager.state_path.write_text(json.dumps({'pid':123,'created':7,'python':sys.executable,'server':str(fixture.SERVER_FILE)}),encoding='utf8')
-        proc=mock.Mock();proc.exe.return_value=sys.executable;proc.create_time.return_value=7
-        prefix=[sys.executable,str(fixture.SERVER_FILE),'--config',str(manager.dir/'service.json')]
+        approved=manager.root/'serve/server.py'
+        manager.state_path.write_text(json.dumps({'pid':123,'created':7,'python':str(manager.python),'server':str(approved)}),encoding='utf8')
+        proc=mock.Mock();proc.exe.return_value=str(manager.python);proc.create_time.return_value=7
+        prefix=[str(manager.python),str(approved),'--config',str(manager.dir/'service.json')]
         with mock.patch('psutil.Process',return_value=proc):
             for suffix in (['--config',str(Path(self.temp.name)/'foreign.json')],['--config='+str(Path(self.temp.name)/'foreign.json')]):
                 proc.cmdline.return_value=prefix+suffix
@@ -112,6 +113,9 @@ class OwnershipRecovery(unittest.TestCase):
         config, child, proc=mock.Mock(),mock.Mock(),mock.Mock()
         config.poll.return_value,config.returncode=0,0
         child.pid=123;proc.create_time.return_value=7;proc.is_running.return_value=True
+        (manager.root/'serve').mkdir()
+        (manager.root/'serve/server.py').touch()
+        (manager.dir/'service.json').write_text('{}',encoding='utf8')
         return manager,config,child,proc
 
     def test_incompatible_ready_response_stops_new_owned_server(self):
