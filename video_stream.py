@@ -32,6 +32,41 @@ def event_bounds(start, end, first_pts, last_pts, speech_boundaries=()):
     return min(last_pts,max(first_pts,start)),min(last_pts,max(first_pts,end))
 
 
+def compact_merge(values, scopes):
+    """Keep bounded merge excerpts; the returned per-window evidence stays intact."""
+    def excerpt(text, limit):
+        return (text if len(text.encode('utf-8'))<=limit else
+                text.encode('utf-8')[:limit-3].decode('utf-8','ignore')+'…')
+    records=[]; cited={}
+    for value,scope in zip(values,scopes):
+        events=sorted(value['events'],key=lambda e:(e['start_s'],e['end_s']))
+        if len(events)>6:
+            events=[events[i*(len(events)-1)//5] for i in range(6)]
+        kept={}
+        if scope:
+            kept.update({i:scope[i] for i in (min(scope),max(scope))})
+        compact=[]
+        for e in events:
+            ids=sorted(e['evidence_frames'],key=lambda i:scope[i]['timestamp_s'])
+            refs=sorted({ids[0],ids[-1]})
+            kept.update({i:scope[i] for i in refs})
+            compact.append(dict(e,description=excerpt(e['description'],160),evidence_frames=refs))
+        entry={'report':excerpt(value['report'],700),'events':compact,
+               'shots':[excerpt(x,120) for x in value['shots'][:2]],
+               'prompt':excerpt(value['prompt'],300),
+               'limitations':[excerpt(s,120) for s in value['limitations'][:3]]}
+        if kept:
+            entry['evidence_start_s']=kept[min(kept)]['timestamp_s']
+            entry['evidence_end_s']=kept[max(kept)]['timestamp_s']
+        if 'dialogue' in value:
+            entry['dialogue']=[{'cue_ids':x['cue_ids'],'observation':excerpt(x['observation'],120)}
+                               for x in value['dialogue'][:4]]
+        records.append(entry)
+        cited.update(kept)
+    return records,EvidenceScope({i:cited[i] for i in sorted(cited)},
+                                 speech_ids=set().union(*(s.speech_ids for s in scopes)))
+
+
 def run(connection, *, video=None, images=None, fps=24, timestamps_json='', start_s=0,
         duration_s=0, sampling_fps=24, task='overview', question='', mode='frames',
         frames_per_segment=8, max_pixels=589824, transcript='', enable_asr=False,
@@ -325,7 +360,7 @@ def run(connection, *, video=None, images=None, fps=24, timestamps_json='', star
             if task=='prompt' and not values[0]['prompt'].strip():
                 raise nodes.StructuredOutputError('Video prompt task returned an empty prompt')
             final.append(values[0]);return None
-        def text(group,scope):
+        def text(group,scope,compact=False):
             timed=[]
             for value in group:
                 entry=dict(value)
@@ -337,6 +372,8 @@ def run(connection, *, video=None, images=None, fps=24, timestamps_json='', star
             value={'task':task,'question':question,'segments':timed,
                 'evidence_frames':[{'index':i,'timestamp_s':frame['timestamp_s']} for i,frame in scope.items()],
                 'coverage':coverage()}
+            if compact:
+                value['merge_note']='These are excerpts only; full window reports are retained separately. Do not fill gaps.'
             if speech is not None:
                 value['speech_evidence']={'status':speech['status'],'timing_precision':speech.get('timing_precision','segment'),
                     'cues':[speech_cues[identity] for identity in sorted(dialogue_ids(scope),
@@ -351,10 +388,16 @@ def run(connection, *, video=None, images=None, fps=24, timestamps_json='', star
                 groups.append((group,scope));group=[value];scope=EvidenceScope(stage_scope,speech_ids=dialogue_ids(stage_scope))
             else:group=candidate;scope=candidate_scope
         if group:groups.append((group,scope))
-        if len(groups)>=len(values):raise core.StrataError('Dense video summaries exceed the merge budget; reduce output length')
+        compact=False
+        if len(groups)>=len(values):
+            # Verbose intermediate answers can leave no pair below the input
+            # cap. Use a bounded, disclosed view instead of stopping after
+            # all frames have already been analyzed.
+            groups=[compact_merge(values[i:i+2],scopes[i:i+2]) for i in range(0,len(values),2)]
+            compact=True
         requests=[]
         for group,scope in groups:
-            prompt=text(group,scope)
+            prompt=text(group,scope,compact=compact)
             if len(prompt.encode())>12000:raise core.StrataError('Dense video summary exceeds the merge budget')
             req=nodes.request(prompt,merge_instruction,**options)
             req['response_format']={'type':'json_schema','json_schema':{'name':'video_summary_full','schema':schema}}

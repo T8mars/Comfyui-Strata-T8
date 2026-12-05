@@ -180,6 +180,31 @@ class DenseVideo(unittest.TestCase):
             with self.assertRaisesRegex(nodes.StructuredOutputError,'outside its cited evidence'):
                 event_bounds(start,end,first,last,(2.28,3.925))
 
+    def test_verbose_windows_are_compacted_for_merge_without_losing_raw_reports(self):
+        client,seen=self.client(native=True)
+        good=client.request.side_effect
+        verbose='观'*2500
+        def response(path,body=None,**kwargs):
+            if path=='/v1/status':return good(path,body,**kwargs)
+            content=body['messages'][-1]['content']
+            if isinstance(content,list):
+                seen.append(body)
+                frames=json.loads(content[0]['text'])['frames']
+                return fixture.completion(fixture.result(verbose,[{
+                    'start_s':frames[0]['timestamp_s'],'end_s':frames[-1]['timestamp_s'],
+                    'description':'seen','evidence_frames':[f['index'] for f in frames]}]))
+            return good(path,body,**kwargs)
+        client.request.side_effect=response
+        with mock.patch.object(core,'Client',return_value=client),mock.patch.object(core,'cleanup'):
+            out=nodes.StrataVideoAnalyzeFull().run(self.connection,images=fixture.images(48),fps=24,
+                    mode='native',sampling_strategy='source',frames_per_segment=16)
+        report=json.loads(out['result'][1]);self.assertTrue(report['coverage']['analysis_completed'])
+        self.assertEqual([s['report'] for s in report['segments']],[verbose]*3)
+        summaries=[r['messages'][-1]['content'] for r in seen if isinstance(r['messages'][-1]['content'],str)]
+        compact=[json.loads(msg) for msg in summaries if 'merge_note' in msg]
+        self.assertTrue(compact);self.assertTrue(all(len(msg.encode('utf-8'))<=12000 for msg in summaries))
+        self.assertGreaterEqual(max(len(p['segments']) for p in compact),2)
+
     def test_observation_scope_is_not_reused_for_complete_video_summary(self):
         client,seen=self.client()
         with mock.patch.object(core,'Client',return_value=client),mock.patch.object(core,'cleanup'):
