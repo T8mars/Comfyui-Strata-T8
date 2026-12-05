@@ -205,6 +205,39 @@ class DenseVideo(unittest.TestCase):
         self.assertTrue(compact);self.assertTrue(all(len(msg.encode('utf-8'))<=12000 for msg in summaries))
         self.assertGreaterEqual(max(len(p['segments']) for p in compact),2)
 
+    def test_short_summary_retries_typed_length_once_in_same_lease(self):
+        short='The previous summary exceeded the output limit.'
+        exhausted='HTTP 502 structured_output_failed: structured output was incomplete (finish_reason=length); increase the output budget'
+        for failure,should_pass,expected_count in ((None,True,2),(exhausted,False,2),('no JSON',False,1)):
+            with self.subTest(failure=failure):
+                client,seen=self.client(native=True)
+                good=client.request.side_effect
+                summaries=[]
+                def respond(path,body=None,**kwargs):
+                    if path!='/v1/chat/completions' or isinstance(body['messages'][-1]['content'],list):
+                        return good(path,body,**kwargs)
+                    summaries.append(body)
+                    if short not in body['messages'][0]['content']:
+                        raise core.StructuredServiceError('no JSON' if expected_count==1 else exhausted)
+                    if failure:
+                        raise core.StructuredServiceError(failure)
+                    return good(path,body,**kwargs)
+                client.request.side_effect=respond
+                with mock.patch.object(core,'Client',return_value=client),mock.patch.object(core,'cleanup') as cleanup:
+                    def run():
+                        return nodes.StrataVideoAnalyzeFull().run(self.connection,images=fixture.images(32),fps=24,
+                            sampling_strategy='source',mode='native',frames_per_segment=16,max_tokens=512)
+                    if should_pass:
+                        report=json.loads(run()['result'][1]);self.assertEqual(len(report['segments']),2)
+                    else:
+                        with self.assertRaises(core.StructuredServiceError):run()
+                    cleanup.assert_called_once()
+                self.assertEqual(len(summaries),expected_count)
+                if expected_count==2:
+                    self.assertEqual(summaries[0]['messages'][-1],summaries[1]['messages'][-1])
+                    self.assertEqual(summaries[1]['max_tokens'],512)
+                    self.assertEqual(summaries[0]['response_format'],summaries[1]['response_format'])
+
     def test_observation_scope_is_not_reused_for_complete_video_summary(self):
         client,seen=self.client()
         with mock.patch.object(core,'Client',return_value=client),mock.patch.object(core,'cleanup'):

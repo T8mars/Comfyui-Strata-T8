@@ -820,17 +820,21 @@ def generate_pipeline(connection, requests, continuation, *, max_followups=32, c
                          expected_profile=expected_profile)
 
 
-def generate_video_pipeline(connection, requests, continuation, *, capability_check=None, stage_cache=None, expected_profile=None):
+def generate_video_pipeline(connection, requests, continuation, *, capability_check=None, stage_cache=None,
+                            expected_profile=None, shorter_summary=None):
     """Opt-in streamed video stages share one lease with a bounded 512-call tail."""
     validate_requests(requests)
     if not callable(continuation) or (capability_check is not None and not callable(capability_check)):
         raise StrataError('Invalid streaming video pipeline')
+    if shorter_summary is not None and not callable(shorter_summary):
+        raise StrataError('Invalid shorter summary callback')
     with profile_lock(connection.profile):
         return _generate(connection, requests, continuation, 512, capability_check, stage_cache=stage_cache,
-                         expected_profile=expected_profile)
+                         expected_profile=expected_profile, shorter_summary=shorter_summary)
 
 
-def _generate(connection, requests, continuation=None, max_followups=32, capability_check=None, stage_cache=None, expected_profile=None):
+def _generate(connection, requests, continuation=None, max_followups=32, capability_check=None,
+              stage_cache=None, expected_profile=None, shorter_summary=None):
     profile = read_profile(connection.profile)
     if expected_profile is not None and profile != expected_profile:
         raise StrataError('Service profile changed after speech preparation; run video analysis again')
@@ -879,7 +883,7 @@ def _generate(connection, requests, continuation=None, max_followups=32, capabil
             baseline = gpu_handoff(profile) if profile.get('same_gpu') else None
             answers = []
             pending = list(requests)
-            stage_start, followups = 0, 0
+            stage_start, followups, retries = 0, 0, 0
             while pending:
                 request = pending.pop(0)
                 check()
@@ -887,7 +891,19 @@ def _generate(connection, requests, continuation=None, max_followups=32, capabil
                 if any(isinstance(m.get('content'), list) for m in request['messages']) and not status['vision']['enabled']:
                     raise StrataError('Enable the bundled vision encoder in this profile')
                 result = stage_cache.get(request) if stage_cache is not None else None
-                if result is None:result = client.request('/v1/chat/completions', request, check=check)
+                if result is None:
+                    try:
+                        result = client.request('/v1/chat/completions', request, check=check)
+                    except StructuredServiceError as error:
+                        if shorter_summary is None or 'finish_reason=length)' not in str(error):
+                            raise
+                        revised = shorter_summary(request)
+                        if revised is None or followups+retries>=max_followups:
+                            raise
+                        validate_requests([revised])
+                        retries += 1
+                        check()
+                        result = client.request('/v1/chat/completions', revised, check=check)
                 choices = result.get('choices')
                 if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict) or not isinstance(choices[0].get('message'), dict):
                     raise StrataError('Malformed chat completion: missing choices/message')
@@ -911,7 +927,7 @@ def _generate(connection, requests, continuation=None, max_followups=32, capabil
                     if next_stage is not None:
                         validate_requests(next_stage)
                         followups += len(next_stage)
-                        if followups > max_followups:
+                        if followups+retries > max_followups:
                             raise StrataError('Generation pipeline exceeded its follow-up request limit')
                         pending = list(next_stage)
                         stage_start = len(answers)

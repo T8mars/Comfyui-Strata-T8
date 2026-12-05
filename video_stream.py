@@ -67,6 +67,23 @@ def compact_merge(values, scopes):
                                  speech_ids=set().union(*(s.speech_ids for s in scopes)))
 
 
+def shorter_summary(request):
+    spec=request.get('response_format',{}).get('json_schema',{})
+    if spec.get('name')!='video_summary_full':
+        return None
+    # Keep the same scope, user token limit, response contract, and synthesis
+    # question. Do not retry malformed output or generate replacement frames.
+    target=max(16,min(120,request.get('max_tokens',1024)//8))
+    messages=copy.deepcopy(request['messages'])
+    messages[0]['content']+=(
+        '\nThe previous summary exceeded the output limit. Emit one compact JSON object without markdown. '
+        f'Use at most {target} words in report. Include only the key visual changes (at most 3 events); '
+        'cite only the 1–2 supporting frame IDs per event and use their supplied timestamps. '
+        'Do not repeat the time ranges or frame lists in report. Keep dialogue discrepancies that answer the question, '
+        'and all other fields minimal. Use empty arrays where no entries are essential. Finish the JSON object.')
+    return dict(request,messages=messages)
+
+
 def run(connection, *, video=None, images=None, fps=24, timestamps_json='', start_s=0,
         duration_s=0, sampling_fps=24, task='overview', question='', mode='frames',
         frames_per_segment=8, max_pixels=589824, transcript='', enable_asr=False,
@@ -404,7 +421,7 @@ def run(connection, *, video=None, images=None, fps=24, timestamps_json='', star
             requests.append(req)
         scopes=[scope for _,scope in groups];return requests
     answers=core.generate_video_pipeline(connection,[first_req],continuation,
-        capability_check=adapter.native_capability if mode=='native' else None,
+        capability_check=adapter.native_capability if mode=='native' else None,shorter_summary=shorter_summary,
         **({'expected_profile':speech_profile} if speech_profile is not None else {}),
         **({'stage_cache':journal} if journal is not None else {}))
     result={'contract_version':1,'mode':mode,'task':task,'analysis':final[0],'segments':initial,
