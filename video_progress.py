@@ -99,8 +99,20 @@ class Journal:
             if not re.fullmatch('[0-9a-f]{64}',path.stem):continue
             try:
                 if path.is_symlink() or getattr(path,'is_junction',lambda:False)() or not path.is_file():continue
-                if now-path.stat().st_mtime>86400:path.unlink()
-            except OSError:
+                info=path.stat()
+                if now-info.st_mtime<=86400 or info.st_size>8*1024**2:continue
+                # File copies can preserve or reset filesystem timestamps.
+                # Only the stored expiry is authoritative for a saved stage.
+                stored=core.json_loads(path.read_text(encoding='utf-8'))
+                if not isinstance(stored,dict) or stored.get('contract_version')!=1:continue
+                expiry=stored.get('expires')
+                if type(expiry) in (int,float) and expiry<=now:
+                    current=path.stat()
+                    # Reading can update atime; only a file/content change
+                    # invalidates the cleanup decision.
+                    identity=lambda st:(st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns)
+                    if identity(current)==identity(info):path.unlink(missing_ok=True)
+            except (OSError,UnicodeError,core.StrataError):
                 continue  # An unavailable old journal must not block unrelated work.
         if len(list(self.directory.glob('*.json')))>=128 and not self.path.exists():raise core.StrataError('Clear older saved video progress before starting another task')
         self.value={'contract_version':1,'config':config,'responses':{},'expires':now+86400}
@@ -111,8 +123,11 @@ class Journal:
         config=self.value['config']
         self.value={'contract_version':1,'config':config,'responses':{},'expires':now+86400}
         if self.path.exists():
-            if self.path.is_symlink() or self.path.stat().st_size>8*1024**2:raise core.StrataError('Invalid saved video progress')
-            saved=core.json_loads(self.path.read_text(encoding='utf-8'))
+            try:
+                if self.path.is_symlink() or self.path.stat().st_size>8*1024**2:raise core.StrataError('Invalid saved video progress')
+                saved=core.json_loads(self.path.read_text(encoding='utf-8'))
+            except FileNotFoundError:
+                return  # A concurrent clear/expiry happened before this snapshot.
             if (not isinstance(saved,dict) or saved.get('contract_version')!=1
                     or type(saved.get('expires')) not in (int,float)
                     or not isinstance(saved.get('responses'),dict)
@@ -121,7 +136,7 @@ class Journal:
             if saved['expires']<=now:
                 # File copies and restores can refresh mtime; the persisted
                 # expiration still bounds reuse to the promised 24 hours.
-                self.path.unlink()
+                self.path.unlink(missing_ok=True)
             else:
                 if saved.get('config')!=config:raise core.StrataError('Saved video source or analysis options changed')
                 self.value=saved

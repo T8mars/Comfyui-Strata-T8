@@ -1,4 +1,5 @@
 """Only expired owned journal files may be removed during unrelated task startup."""
+import json
 import os
 from pathlib import Path
 import time
@@ -19,6 +20,8 @@ class JournalStartupCleanup(unittest.TestCase):
         self.bind(journal)
         journal.record({'stage':1}, {'text':'old evidence'})
         journal.commit()
+        value = dict(journal.value, expires=time.time()-1)
+        journal.path.write_text(json.dumps(value), encoding='utf-8')
         stamp = time.time()-2*86400
         os.utime(journal.path, (stamp, stamp))
         return journal.path

@@ -7,6 +7,7 @@ import errno
 import hashlib
 import http.client
 import io
+import ipaddress
 import json
 import math
 import os
@@ -35,6 +36,10 @@ class _CompletionModelChanged(StrataError):
     pass
 
 
+class _ReleaseIdentityChanged(StrataError):
+    pass
+
+
 def _completion_message(result, request, *, cached=False):
     if not isinstance(result, dict):
         raise StrataError('Malformed chat completion: expected a response object')
@@ -46,6 +51,8 @@ def _completion_message(result, request, *, cached=False):
             if cached:
                 raise StrataError('Saved chat completion came from a different model; clear saved progress')
             raise _CompletionModelChanged('Strata replied from a different model after the status check; retry with the current service')
+    if result.get('error') is not None:
+        raise StrataError('Strata returned an error inside a successful HTTP response')
     choices = result.get('choices')
     if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict) or not isinstance(choices[0].get('message'), dict):
         raise StrataError('Malformed chat completion: missing choices/message')
@@ -155,6 +162,15 @@ def read_profile(name):
         raise StrataError('Saved profile could not be read') from None
 
 
+def _endpoint_hostname(value):
+    if ':' in value:
+        try:
+            return str(ipaddress.IPv6Address(value))
+        except ValueError:
+            pass
+    return value
+
+
 def normalize_profile(profile):
     if not isinstance(profile, dict):
         raise StrataError('Profile must be a JSON object')
@@ -190,7 +206,8 @@ def normalize_profile(profile):
         raise StrataError('Use an HTTP(S) service URL without embedded credentials, query or fragment')
     if url.path.rstrip('/') not in ('', '/v1'):
         raise StrataError('Service URL path must be empty or /v1')
-    if profile.get('same_gpu') and url.hostname not in ('127.0.0.1', 'localhost', '::1'):
+    hostname = _endpoint_hostname(url.hostname)
+    if profile.get('same_gpu') and hostname not in ('127.0.0.1', 'localhost', '::1'):
         raise StrataError('GPU handoff requires a local service')
     for key in ('allow_lifecycle', 'same_gpu'):
         if key in profile and not isinstance(profile[key], bool):
@@ -234,7 +251,7 @@ def normalize_profile(profile):
         json.dumps(profile, ensure_ascii=False, allow_nan=False).encode('utf-8')
     except (TypeError, ValueError, OverflowError, RecursionError):
         raise StrataError('Profile values must be JSON data with text member names, valid Unicode and finite numbers') from None
-    host = '['+url.hostname+']' if ':' in url.hostname else url.hostname
+    host = '['+hostname+']' if ':' in hostname else hostname
     profile['url'] = urllib.parse.urlunsplit((url.scheme, f'{host}:{port}', url.path.rstrip('/'), '', ''))
     return profile
 
@@ -515,7 +532,8 @@ def profile_lock(name, check=interrupted):
 def service_lock(profile, check=interrupted):
     # Endpoint locking also protects profiles that use different same_gpu flags.
     url = urllib.parse.urlsplit(profile['url'])
-    host = 'loopback' if url.hostname in ('localhost', '127.0.0.1', '::1') else url.hostname
+    hostname = _endpoint_hostname(url.hostname)
+    host = 'loopback' if hostname in ('localhost', '127.0.0.1', '::1') else hostname
     keys = [f'endpoint:{url.scheme}:{host}:{url.port or (443 if url.scheme == "https" else 80)}']
     if profile.get('same_gpu'):
         keys.append('gpu:0')
@@ -783,9 +801,27 @@ def gpu_handoff(profile):
     return device, free, torch.cuda.memory_allocated(device)
 
 
-def cleanup(client, profile, manager, baseline):
+def _release_identity(status):
+    if status and isinstance(status.get('instance_id'), str) and status['instance_id']:
+        return status['instance_id'], status['model']
+    return None
+
+
+def _require_release_identity(identity, status):
+    if identity is not None and _release_identity(status) != identity:
+        raise _ReleaseIdentityChanged('Strata service identity changed during resource release; refusing replacement cleanup')
+
+
+def _cleanup_bound(client, profile, manager, baseline, status):
+    if _release_identity(status) is not None:
+        return cleanup(client, profile, manager, baseline, expected_status=status)
+    return cleanup(client, profile, manager, baseline)
+
+
+def cleanup(client, profile, manager, baseline, *, expected_status=None):
     deadline = time.monotonic()+float(profile.get('cleanup_timeout_s', 90))
     last, stopped = None, False
+    identity = _release_identity(expected_status)
     def remaining(limit):
         budget = deadline-time.monotonic()
         if budget <= 0:
@@ -794,11 +830,17 @@ def cleanup(client, profile, manager, baseline):
     while time.monotonic() < deadline:
         try:
             status = service_status(client.request('/v1/status', check=None, timeout=remaining(3)))
+            _require_release_identity(identity, status)
+            if identity is None:
+                identity = _release_identity(status)
             if not status['activity']['in_flight']:
                 client.request('/v1/unload', {}, check=None, timeout=remaining(5))
                 status = service_status(client.request('/v1/status', check=None, timeout=remaining(3)))
+                _require_release_identity(identity, status)
                 if not status['activity']['in_flight'] and not status['loaded'] and not any(p['running'] or p['loaded'] or p['starting'] for p in status['processes'].values()):
                     break
+        except _ReleaseIdentityChanged:
+            raise
         except (StrataError, KeyError) as error:
             last = error
         time.sleep(min(.2, max(0, deadline-time.monotonic())))
@@ -909,7 +951,7 @@ def _generate(connection, requests, continuation=None, max_followups=32, capabil
             if stage_cache is not None:stage_cache.bind(status,client,check)
             cleanup_required = bool(profile.get('allow_lifecycle'))
             if profile.get('same_gpu') and (status['loaded'] or any(p['running'] or p['loaded'] or p['starting'] for p in status['processes'].values())):
-                if cleanup(client, profile, manager, None):
+                if _cleanup_bound(client, profile, manager, None, status):
                     # A confirmed fallback stop invalidates the old HTTP/model identity.
                     cleanup_required = False
                     status = manager.ensure(client, check=check, prepare_check=lambda: gpu_handoff(profile))
@@ -969,14 +1011,14 @@ def _generate(connection, requests, continuation=None, max_followups=32, capabil
                             raise StrataError('Generation pipeline exceeded its follow-up request limit')
                         pending = list(next_stage)
                         stage_start = len(answers)
-        except _CompletionModelChanged:
-            # The reply no longer belongs to the model whose lifecycle was
-            # authorized. Do not send an automatic unload to the replacement.
+        except (_CompletionModelChanged, _ReleaseIdentityChanged):
+            # Neither a changed reply nor a changed status authorizes a second
+            # release attempt against the replacement service.
             cleanup_required = False
             raise
         finally:
             if cleanup_required:
-                cleanup(client, profile, manager, baseline)
+                _cleanup_bound(client, profile, manager, baseline, status)
         # Release is deliberately independent of cancellation. Check once more
         # after it completes so Stop during release cannot publish an answer.
         interrupted()
@@ -1020,11 +1062,12 @@ def _control(connection, action, check=interrupted):
                 raise StrataError('Same-GPU mode requires parallel=1')
             if status.get('protocol_version') != 1 or status['activity']['in_flight']:
                 raise StrataError('Load requires an idle compatible Strata-T8 service')
-            if profile.get('same_gpu') and cleanup(client, profile, manager, None):
+            if profile.get('same_gpu') and _cleanup_bound(client, profile, manager, None, status):
                 status = service_status(manager.ensure(client, check=check, prepare_check=lambda: gpu_handoff(profile)))
                 if status['concurrency']['serving'] != 1 or status['activity']['in_flight']:
                     raise StrataError('Load requires an idle compatible Strata-T8 service with parallel=1')
         baseline = gpu_handoff(profile) if action == 'load' and profile.get('same_gpu') else None
+        authorized = status if action == 'load' else None
         status = None
         try:
             if action == 'load':
@@ -1035,12 +1078,13 @@ def _control(connection, action, check=interrupted):
             status = service_status(client.request('/v1/status', timeout=5, check=check))
         finally:
             if action == 'load' and (profile.get('same_gpu') or status is None) and profile.get('allow_lifecycle'):
-                stopped = cleanup(client, profile, manager, baseline)
+                stopped = _cleanup_bound(client, profile, manager, baseline, authorized)
                 if status is not None:
                     if stopped:
                         status['after_release'] = {'service':'strata','stopped':True,'released':True}
                     else:
                         final = service_status(client.request('/v1/status', timeout=5, check=None))
+                        _require_release_identity(_release_identity(authorized), final)
                         if final['activity']['in_flight'] or final['loaded'] or any(
                                 process['running'] or process['loaded'] or process['starting'] for process in final['processes'].values()):
                             raise StrataError('Strata resources became active after release; downstream work is blocked')
