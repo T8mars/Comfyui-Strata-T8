@@ -46,6 +46,22 @@ class DenseVideo(unittest.TestCase):
         self.assertTrue(all(len(json.loads(r['messages'][-1]['content'][0]['text'])['frames'])==8 for r in chunks))
         cleanup.assert_called_once()
 
+    def test_source_fps_variable_timestamps_are_not_sampled_down(self):
+        client,seen=self.client(native=True)
+        times=[0,.01,.02,.15,.3,.81,.819,.9,1.1,1.13,1.19]
+        with mock.patch.object(core,'Client',return_value=client),mock.patch.object(core,'cleanup'):
+            output=nodes.StrataVideoAnalyzeFull().run(self.connection,images=fixture.images(len(times)),fps=10,
+                timestamps_json=json.dumps(times),sampling_fps=1,sampling_strategy='source',mode='native',
+                frames_per_segment=4,max_tokens=512)
+        coverage=json.loads(output['result'][3])
+        self.assertEqual((coverage['sample_count'],coverage['total_segments']),(11,3))
+        parts=[p for r in seen if isinstance(r['messages'][-1]['content'],list)
+                 for p in r['messages'][-1]['content'] if p.get('type')=='strata_video']
+        self.assertEqual([len(p['frames']) for p in parts],[4,4,3])
+        pts=[f['source_timestamp_s'] for p in parts for f in p['frames']]
+        for a,b in zip(pts,times):self.assertAlmostEqual(a,b)
+        self.assertEqual(coverage['estimated_frames'],len(times))
+
     def test_15_seconds_native_has_360_frames_but_no_request_has_more_than_16(self):
         client,seen=self.client(native=True)
         with mock.patch.object(core,'Client',return_value=client),mock.patch.object(core,'cleanup') as cleanup:

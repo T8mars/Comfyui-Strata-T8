@@ -726,7 +726,7 @@ class StrataVideoAnalyzeFull(Base):
             'frames_per_segment': ('INT', {'default': 8, 'min': 2, 'max': 16}),
             'max_pixels': ('INT', {'default': 589824, 'min': 65536, 'max': 1048576}), **settings},
             'optional': {'video': ('VIDEO',), 'images': ('IMAGE',),
-                'sampling_strategy': (['uniform','adaptive'],{'default':'uniform','tooltip':'Adaptive sampling retains time coverage and uses a bounded CPU pixel-change scan. It does not track object identity.'}),
+                'sampling_strategy': (['uniform','adaptive','source'],{'default':'uniform','tooltip':'Source keeps the exact original frame times and automatically splits the full interval. Adaptive sampling retains time coverage and uses a bounded CPU pixel-change scan. It does not track object identity.'}),
                 'continuity': ('BOOLEAN',{'default':False,'tooltip':'Reserve one frame slot for the previous window boundary and retain bounded chronological history.'}),
                 'save_progress': ('BOOLEAN',{'default':False,'tooltip':'Cache validated stage responses locally for 24 hours. Rerunning the same source/workflow resumes without repeating completed model requests.'}),
                 'progress_key': ('STRING',{'default':'','tooltip':'Optional private task label. Empty uses the source/options fingerprint; changed source/settings create a new task.'}),

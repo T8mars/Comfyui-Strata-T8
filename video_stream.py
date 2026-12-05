@@ -42,7 +42,7 @@ def run(connection, *, video=None, images=None, fps=24, timestamps_json='', star
             raise core.StrataError(f'Video {name} exceeds its text budget')
         core.text_unicode(text)
     nodes.request(question, selected, **options)
-    if sampling_strategy not in ('uniform','adaptive') or any(type(v) is not bool for v in (continuity,save_progress,clear_progress)):
+    if sampling_strategy not in ('uniform','adaptive','source') or any(type(v) is not bool for v in (continuity,save_progress,clear_progress)):
         raise core.StrataError('Invalid optional video sampling/progress settings')
     if not isinstance(progress_key,str) or len(progress_key)>128:
         raise core.StrataError('Video progress key must be at most 128 characters')
@@ -66,21 +66,37 @@ def run(connection, *, video=None, images=None, fps=24, timestamps_json='', star
     if options.get('max_tokens',2048) > 4096:
         raise core.StrataError('Video output is limited to 4096 tokens per stage')
     first_end = start_s + min(frames_per_segment/sampling_fps, duration_s or math.inf)
-    def sample(begin, end):
+    def sample(begin, end, *, index=False):
         try:
             return adapter.sample_input(video=video, images=images, fps=fps, timestamps_json=timestamps_json,
                 start_s=begin, end_s=end, sampling_fps=sampling_fps,
                 max_frames=frames_per_segment, max_pixels=max_pixels,
-                **({'sampling_strategy':'adaptive'} if sampling_strategy=='adaptive' else {}))
+                **({'sampling_strategy':'source-index' if index else sampling_strategy} if sampling_strategy!='uniform' else {}))
         except adapter.shared().VideoWindowEmpty as error:
             return adapter.shared().SampledVideo([], error.manifest)
-    first = sample(start_s, first_end)
+    source_mode = sampling_strategy=='source'
+    first = sample(start_s,start_s+duration_s if duration_s else None,index=True) if source_mode else sample(start_s, first_end)
     source_duration = first.manifest['source'].get('input_duration_s', first.manifest['source'].get('duration_s'))
     source_duration = adapter.number(source_duration, 'source duration', high=86400, positive=True)
     end_s = min(source_duration, start_s + duration_s) if duration_s else source_duration
     if end_s <= start_s or end_s-start_s > 3600:
         raise core.StrataError('Select a nonempty VIDEO window of at most 3600 seconds')
     count = max(1, math.ceil((end_s-start_s)*sampling_fps/frames_per_segment - 1e-9))
+    edges=None
+    indexed_count = 0
+    if source_mode:
+        source=first.manifest['source']
+        indexed_count = source.get('indexed_frame_count', 0)
+        edges=source.get('indexed_window_edges_s',[start_s,end_s] if not first.frames else None)
+        if (not isinstance(edges,list) or len(edges)<2 or abs(edges[0]-start_s)>1e-6 or
+            abs(edges[-1]-end_s)>1e-6 or any(not math.isfinite(t) for t in edges) or
+            any(r<=l for l,r in zip(edges,edges[1:]))):
+            raise core.StrataError('Invalid source PTS index')
+        count=len(edges)-1
+        if (type(indexed_count) is not int or indexed_count < 0 or
+                max(1,(indexed_count+frames_per_segment-1)//frames_per_segment)!=count or
+                bool(indexed_count)!=bool(first.frames)):
+            raise core.StrataError('Invalid indexed source frame count')
     if count > MAX_SEGMENTS:
         raise core.StrataError(f'Video needs {count} segments; select a shorter duration or lower sampling_fps (max {MAX_SEGMENTS} segments)')
     speech = None
@@ -141,7 +157,7 @@ def run(connection, *, video=None, images=None, fps=24, timestamps_json='', star
         return {'sample_count':len(times), 'window_start_s':start_s, 'window_end_s':end_s,
             'first_sample_s':times[0] if times else None, 'last_sample_s':times[-1] if times else None,
             'max_sample_gap_s':max((b-a for a,b in zip(times,times[1:])),default=0),
-            'target_sampling_fps':sampling_fps, 'estimated_frames':math.ceil((end_s-start_s)*sampling_fps-1e-9),
+            'target_sampling_fps':None if source_mode else sampling_fps, 'estimated_frames':indexed_count if source_mode else math.ceil((end_s-start_s)*sampling_fps-1e-9),
             'completed_segments':len(initial), 'total_segments':count,
             'completed_windows':next_segment, 'empty_segments':len(empty_windows),
             'visual_segments':next_segment-len(empty_windows),
@@ -229,7 +245,10 @@ def run(connection, *, video=None, images=None, fps=24, timestamps_json='', star
             core.interrupted()
             begin=start_s+next_segment*frames_per_segment/sampling_fps
             stop=min(end_s,start_s+(next_segment+1)*frames_per_segment/sampling_fps)
+            if source_mode:begin,stop=edges[next_segment:next_segment+2]
             sampled=first if next_segment==0 else sample(begin,stop)
+            if source_mode and len(sampled.frames) != min(frames_per_segment,indexed_count-next_segment*frames_per_segment):
+                raise core.StrataError('Decoded original-frame count differs from the source index; not filling unseen frames')
             next_segment+=1
             if not sampled.frames:
                 empty_windows.append({'start_s':begin,'end_s':stop,'visual_status':'no_source_frames'})

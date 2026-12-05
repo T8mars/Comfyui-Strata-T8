@@ -82,7 +82,7 @@ def pil_frame(tensor, max_pixels, alpha=None):
 
 
 def sample_tensor(images, *, fps, timestamps_json='', start_s=0, end_s=None,
-                  sampling_fps=1, max_frames=64, max_pixels=589824, alpha=None):
+                  sampling_fps=1, max_frames=64, max_pixels=589824, alpha=None, sampling_strategy='uniform'):
     if (not hasattr(images, 'shape') or len(images.shape) != 4 or images.shape[-1] not in (3, 4)
             or not 1 <= images.shape[0] <= 180000 or images.shape[1] < 1 or images.shape[2] < 1
             or images.shape[1] * images.shape[2] > 16 * 1048576):
@@ -98,8 +98,17 @@ def sample_tensor(images, *, fps, timestamps_json='', start_s=0, end_s=None,
     if stop <= start_s or stop - start_s > MAX_DURATION:
         raise core.StrataError('Select a nonempty IMAGE window of at most 3600 seconds')
     # Only selected tensor slices reach CPU; never .cpu() the entire video batch.
+    original = sampling_strategy in ('source','source-index')
     selected = []
-    for target in shared().sampling_schedule(start_s, stop, sampling_fps, max_frames):
+    edges = None
+    if original:
+        idx=list(range(bisect.bisect_left(values,start_s),bisect.bisect_left(values,stop)))
+        if len(idx)>max_frames*(256 if sampling_strategy=='source-index' else 1):
+            raise core.StrataError('Original-frame window exceeds budget; choose a shorter duration')
+        source_count=len(idx)
+        edges=[start_s]+[(values[idx[i-1]]+values[idx[i]])/2 for i in range(max_frames,len(idx),max_frames)]+[stop]
+        stop=edges[1]; selected=idx[:max_frames]
+    for target in ([] if original else shared().sampling_schedule(start_s, stop, sampling_fps, max_frames)):
         # Equal CFR times reached through addition/division can differ by ulps.
         # Do not skip the source frame solely because the target rounded upward.
         index = bisect.bisect_left(values, target - 4*math.ulp(target))
@@ -122,6 +131,9 @@ def sample_tensor(images, *, fps, timestamps_json='', start_s=0, end_s=None,
     result.manifest.setdefault('source', {}).update({'timestamp_basis': 'provided' if timestamps_json.strip() else 'estimated_cfr',
                                                     'input_frame_count': int(images.shape[0]),
                                                     'duration_s': source_duration})
+    if edges is not None:
+        result.manifest['source'].update(indexed_window_edges_s=edges,indexed_frame_count=source_count)
+        result.manifest['coverage']['frame_cap_applied']=False
     if alpha is not None:
         result.manifest['source']['alpha_compositing'] = 'white'
     result.manifest.setdefault('coverage', {}).update({'requested_start_s': start_s, 'requested_end_s': stop})
@@ -220,7 +232,7 @@ def file_timing(state, raw_duration):
     return original_start, number(duration, 'duration', high=86400, positive=True)
 
 
-def file_adapter(video, *, start_s, end_s, sampling_fps, max_frames, max_pixels, cancel):
+def file_adapter(video, *, start_s, end_s, sampling_fps, max_frames, max_pixels, cancel, sampling_strategy='uniform'):
     state, crop, source = file_source(video)
     original_start, duration = file_timing(state, metadata_guard(source))
     stop = duration if end_s is None else min(duration, end_s)
@@ -231,10 +243,15 @@ def file_adapter(video, *, start_s, end_s, sampling_fps, max_frames, max_pixels,
         result = shared().sample_video(source, start_s=original_start + start_s,
                                    end_s=original_start + stop, sampling_fps=sampling_fps,
                                    max_frames=max_frames, max_pixels=max_pixels, max_duration_s=MAX_DURATION,
-                                   max_input_bytes=MAX_INPUT_BYTES, cancel=cancel, crop=crop)
+                                   max_input_bytes=MAX_INPUT_BYTES, cancel=cancel, crop=crop, sampling_strategy=sampling_strategy)
     except shared().VideoWindowEmpty as error:
         empty = error
         result = shared().SampledVideo([], error.manifest)
+    edges=result.manifest['source'].get('indexed_window_edges_s')
+    if edges:
+        edges=[start_s]+[x-original_start for x in edges[1:-1]]+[stop]
+        result.manifest['source']['indexed_window_edges_s']=edges
+        stop=edges[1]
     result.manifest['source'].update({'adapter': 'official_file_state_v1', 'input_time_origin_s': start_s,
                                      'input_duration_s': duration, 'source_pts_preserved': True,
                                      'original_media_time_origin_s': original_start + start_s,
@@ -248,7 +265,7 @@ def file_adapter(video, *, start_s, end_s, sampling_fps, max_frames, max_pixels,
     return result
 
 
-def list_adapter(video, *, start_s, end_s, sampling_fps, max_frames, max_pixels):
+def list_adapter(video, *, start_s, end_s, sampling_fps, max_frames, max_pixels, sampling_strategy='uniform'):
     state = vars(video)
     if (set(state) != {'videos', 'complete_audio', '_VideoFromList__buffer'} or not isinstance(video.videos, list)
             or not 1 <= len(video.videos) <= 64):
@@ -272,6 +289,45 @@ def list_adapter(video, *, start_s, end_s, sampling_fps, max_frames, max_pixels)
     stop = duration if end_s is None else min(end_s, duration)
     if stop <= start_s or stop - start_s > MAX_DURATION:
         raise core.StrataError('Select an accumulated VIDEO window of at most 3600 seconds')
+    if sampling_strategy in ('source','source-index'):
+        # Preserve cuts and each component's original clock. Never apply a
+        # synthetic fps grid to a trimmed/VFR clip or group across a cut.
+        groups=[];total=0;offset=0.;first=None
+        for i,(component,length) in enumerate(zip(video.videos,durations)):
+            check()
+            lo,hi=max(start_s,offset),min(stop,offset+length)
+            if lo<hi:
+                try:
+                    local=file_adapter(component,start_s=lo-offset,end_s=hi-offset,sampling_fps=sampling_fps,
+                                       max_frames=max_frames,max_pixels=max_pixels,cancel=check,sampling_strategy=sampling_strategy)
+                except shared().VideoWindowEmpty as e:
+                    local=shared().SampledVideo([],e.manifest)
+                source=local.manifest['source']
+                edges=source.get('indexed_window_edges_s',[lo-offset,hi-offset])
+                groups.append(lo);groups.extend(x+offset for x in edges[1:-1])
+                total+=source.get('indexed_frame_count',len(local.frames))
+                if len(groups)>256:raise core.StrataError('Source selection exceeds 256 windows')
+                if first is None:first=(local,i,lo,offset)
+            offset+=length
+        groups.append(stop)
+        if first is None:raise core.StrataError('No source interval')
+        if sampling_strategy=='source' and len(groups)!=2:
+            raise core.StrataError('Original-frame window needs the indexed component boundaries')
+        local,i,begin,offset=first
+        pictures=[f.image for f in local.frames]; times=[begin+f.timestamp_s for f in local.frames]
+        try:
+            result=shared().sample_images(pictures,fps=sampling_fps,timestamps=times,source_duration_s=duration,
+                preselected=True,start_s=begin,end_s=groups[1],sampling_fps=sampling_fps,max_frames=max_frames,
+                max_pixels=max_pixels,cancel=check)
+        except shared().VideoWindowEmpty as e:
+            result=shared().SampledVideo([],e.manifest)
+        result.manifest['source'].update(kind='video_list',timestamp_basis='composite_media_clock',
+            indexed_window_edges_s=groups,indexed_frame_count=total)
+        result.manifest['coverage']['timestamp_kind']='composite'
+        for f,orig in zip(result.manifest['frames'],local.frames):
+            f.update(component_index=i,component_source_timestamp_s=orig.source_timestamp_s)
+        if not result.frames:raise shared().VideoWindowEmpty(result.manifest)
+        return result
     targets = shared().sampling_schedule(start_s, stop, sampling_fps, max_frames)
     step = targets[1] - targets[0] if len(targets) > 1 else max(1 / sampling_fps, stop - start_s)
     pictures, times, details = [], [], []
@@ -315,7 +371,7 @@ def list_adapter(video, *, start_s, end_s, sampling_fps, max_frames, max_pixels)
 
 def sample_input(video=None, images=None, *, fps=24, timestamps_json='', start_s=0, end_s=None,
                  sampling_fps=1, max_frames=64, max_pixels=589824, sampling_strategy='uniform'):
-    if sampling_strategy not in ('uniform','adaptive'):
+    if sampling_strategy not in ('uniform','adaptive','source','source-index'):
         raise core.StrataError('Sampling strategy must be uniform or adaptive')
     fps = number(fps, 'fps', high=240, positive=True)
     sampling_fps = number(sampling_fps, 'sampling_fps', high=30, positive=True)
@@ -339,7 +395,7 @@ def sample_input(video=None, images=None, *, fps=24, timestamps_json='', start_s
         return adaptive_input(video=video,images=images,fps=fps,timestamps_json=timestamps_json,start_s=start_s,
                               end_s=end_s,sampling_fps=sampling_fps,max_frames=max_frames,max_pixels=max_pixels)
     if images is not None:
-        return sample_tensor(images, fps=fps, timestamps_json=timestamps_json, start_s=start_s,
+        return sample_tensor(images, sampling_strategy=sampling_strategy, fps=fps, timestamps_json=timestamps_json, start_s=start_s,
                              end_s=end_s, sampling_fps=sampling_fps, max_frames=max_frames, max_pixels=max_pixels)
     if timestamps_json.strip():
         raise core.StrataError('Explicit timestamps apply to IMAGE input only')
@@ -360,13 +416,13 @@ def sample_input(video=None, images=None, *, fps=24, timestamps_json='', start_s
             raise core.StrataError('Invalid video component fps') from None
         if component_fps < .001:
             raise core.StrataError('Video component fps must be at least 0.001')
-        return sample_tensor(components.images, fps=component_fps, start_s=start_s,
+        return sample_tensor(components.images, sampling_strategy=sampling_strategy, fps=component_fps, start_s=start_s,
                              end_s=end_s, sampling_fps=sampling_fps, max_frames=max_frames, max_pixels=max_pixels,
                              alpha=getattr(components, 'alpha', None))
     if name == 'VideoFromList':
-        return list_adapter(video, start_s=start_s, end_s=end_s, sampling_fps=sampling_fps,
+        return list_adapter(video, sampling_strategy=sampling_strategy, start_s=start_s, end_s=end_s, sampling_fps=sampling_fps,
                             max_frames=max_frames, max_pixels=max_pixels)
-    return file_adapter(video, start_s=start_s, end_s=end_s, sampling_fps=sampling_fps,
+    return file_adapter(video, sampling_strategy=sampling_strategy, start_s=start_s, end_s=end_s, sampling_fps=sampling_fps,
                         max_frames=max_frames, max_pixels=max_pixels, cancel=core.interrupted)
 
 
