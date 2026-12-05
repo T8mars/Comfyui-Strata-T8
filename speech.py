@@ -74,15 +74,17 @@ def waveform_window(audio,start,end,offset=0):
     count=math.ceil((end-start)*rate-1e-8)
     pcm_budget(count,waveform.shape[1])
     out=np.zeros((waveform.shape[1],count),dtype=np.float32)
-    left=max(0,round((start-offset)*rate));right=min(waveform.shape[-1],round((end-offset)*rate))
+    # Snap one start to the source sample grid; crop the requested sample
+    # count from there. Rounding both ends independently can lose a sample.
+    source_start=round((start-offset)*rate)
+    left=max(0,source_start);right=min(waveform.shape[-1],source_start+count)
     if right>left:
         value=waveform[0,:,left:right]
         if hasattr(value,'detach'):value=value.detach().to('cpu').float().numpy()
         value=np.asarray(value,dtype=np.float32)
         if not np.isfinite(value).all():raise core.StrataError('AUDIO contains NaN or infinity')
-        destination=max(0,round((offset+left/rate-start)*rate))
-        length=min(value.shape[-1],count-destination)
-        out[:,destination:destination+length]=value[:,:length]
+        destination=left-source_start
+        out[:,destination:destination+value.shape[-1]]=value
     core.interrupted()
     return out,rate
 

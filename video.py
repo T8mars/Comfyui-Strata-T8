@@ -102,7 +102,14 @@ def sample_tensor(images, *, fps, timestamps_json='', start_s=0, end_s=None,
     selected = []
     edges = None
     if original:
-        idx=list(range(bisect.bisect_left(values,start_s),bisect.bisect_left(values,stop)))
+        def boundary(value):
+            # Match sample_images' half-open window at equivalent floating
+            # timestamps, so the index neither loses nor double-counts a frame.
+            i = bisect.bisect_left(values, value)
+            while i and values[i-1] >= value - 4*max(math.ulp(value), math.ulp(values[i-1])):
+                i -= 1
+            return i
+        idx=list(range(boundary(start_s),boundary(stop)))
         if len(idx)>max_frames*(256 if sampling_strategy=='source-index' else 1):
             raise core.StrataError('Original-frame window exceeds budget; choose a shorter duration')
         source_count=len(idx)
@@ -134,8 +141,10 @@ def sample_tensor(images, *, fps, timestamps_json='', start_s=0, end_s=None,
     if edges is not None:
         result.manifest['source'].update(indexed_window_edges_s=edges,indexed_frame_count=source_count,
             indexed_window_frame_counts=[min(max_frames,source_count-i) for i in range(0,source_count,max_frames)] or [0])
-        result.manifest['sampling']['sampling_strategy']='source'
-        result.manifest['coverage']['frame_cap_applied']=False
+        result.manifest['sampling'].update(sampling_strategy='source',
+            requested_targets_s=[values[i] for i in selected])
+        result.manifest['coverage'].update(frame_cap_applied=False,
+            sampling_completed=bool(selected) and len(result.frames)==len(selected))
     if alpha is not None:
         result.manifest['source']['alpha_compositing'] = 'white'
     result.manifest.setdefault('coverage', {}).update({'requested_start_s': start_s, 'requested_end_s': stop})
