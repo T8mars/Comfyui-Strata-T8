@@ -175,7 +175,7 @@ Python 3.10+；此前以运行包 0.1.39-t8.14 完成 ComfyUI 0.38.0 / 前端 1.
 
 ### OpenUncensored Qwen4（本地 Strata 候选）
 
-将 [作者的单体 Q4_K_M GGUF](https://huggingface.co/OpenUncensored/Qwen4-35B-A3B-Uncensored-GGUF/tree/81a0b3d826fcfb27cdc3a04ee91df94218a451d7) 放到外置模型目录；图片和视频在同目录另放同版 BF16 `mmproj`。这些文件由 **Strata** 的设置页导入，不放进节点目录。连接节点使用 Strata API 的 `/v1/models` 返回的 ID，不使用文件名。
+将 [作者的单体 Q4_K_M GGUF](https://huggingface.co/OpenUncensored/Qwen4-35B-A3B-Uncensored-GGUF/tree/81a0b3d826fcfb27cdc3a04ee91df94218a451d7) 放到外置模型目录；图片和视频在同目录另放同版 BF16 `mmproj`。这些文件由 **Strata** 的设置页导入，不放进节点目录。 如果使用 [AtomicChat AD-Q4_K_M](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF/tree/cad1f6be6a0dfaf5fa1fbdd47b2f7a18dd547681)，它是另一套权重，须配对应的 `mmproj-Qwen4-35B-A3B-BF16.gguf`。连接节点使用 Strata API 的 `/v1/models` 返回的 ID，不使用文件名。
 
 外部模式以服务设置为准。托管模式选择包含现代引擎的运行包和外置模型目录，配置 JSON 设 `"vision": "cpu"`；仅需要实验性原生视频且已安装兼容组件时，再设 `"qwen4_temporal": true`（默认关闭）。切换此项会重新创建该节点拥有的服务，不会停止外部配置的服务。
 

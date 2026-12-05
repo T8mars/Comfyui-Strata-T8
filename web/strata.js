@@ -21,7 +21,7 @@ function renderPanel(container) {
     container.replaceChildren();
     container.style.cssText="padding:14px;overflow:auto;height:100%;box-sizing:border-box;font-size:13px;line-height:1.5";
     const title=document.createElement("h3"); title.textContent="Strata-T8"; container.append(title);
-    const note=document.createElement("p"); note.textContent="连接配置保存在本机。工作流只保存配置名称。托管模式使用独立运行包；每次推理结束后自动释放显存。OpenUncensored 使用 CPU 视觉，开启时序视频须在托管配置中设为 qwen4_temporal: true。"; container.append(note);
+    const note=document.createElement("p"); note.textContent="连接配置保存在本机。工作流只保存配置名称。托管模式使用独立运行包；每次推理结束后自动释放显存。按固定版本导入的 Qwen4 GGUF 使用 CPU 视觉，开启时序视频须在托管配置中设为 qwen4_temporal: true。"; container.append(note);
     const select=document.createElement("select"); const refresh=document.createElement("button"); refresh.textContent="刷新配置";
     select.setAttribute("aria-label","已有配置");
     const name=document.createElement("input"); name.value="default"; name.placeholder="配置名称";
