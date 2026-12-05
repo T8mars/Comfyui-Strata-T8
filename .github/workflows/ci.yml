@@ -17,14 +17,30 @@ jobs:
       STRATA_SOURCE_DIR: ${{ github.workspace }}/_strata
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/checkout@v4
-        with:
-          repository: T8mars/Strata-T8
-          ref: de1401d2a7ceb88c954979790b20d1604c10c76f # Strata-T8 0.2.26-t8.1 shared speech files, protocol 1
-          path: _strata
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - name: Read reviewed Strata test runtime
+        id: strata_pin
+        shell: python
+        run: |
+          import json, os, re
+          from pathlib import Path
+
+          source = json.loads(Path("speech-shared-source.json").read_text(encoding="utf-8"))
+          if (not isinstance(source, dict) or source.get("repository") != "T8mars/Strata-T8"
+                  or source.get("source_working_tree_modified") is not False):
+              raise SystemExit("Strata CI requires the reviewed clean speech source record")
+          commit = source.get("commit")
+          if not isinstance(commit, str) or re.fullmatch(r"[0-9a-f]{40}", commit) is None:
+              raise SystemExit("Strata CI runtime pin must be a full lowercase Git commit SHA")
+          with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8", newline="\n") as output:
+              output.write(f"commit={commit}\n")
+      - uses: actions/checkout@v4
+        with:
+          repository: T8mars/Strata-T8
+          ref: ${{ steps.strata_pin.outputs.commit }}
+          path: _strata
       - run: python -m pip install -r requirements.txt numpy jinja2 regex psutil pillow pyyaml av==15.0.0
       - run: python -m unittest discover -s tests -q
       - run: python tools/build_release.py
