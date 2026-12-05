@@ -15,10 +15,16 @@ MAX_REQUEST_BATCH = 64
 
 class EvidenceScope(dict):
     """Visual evidence and independent speech IDs, including audio-only gaps."""
-    def __init__(self, *args, speech_ids=(), omitted_speech=0, **kwargs):
+    def __init__(self, *args, speech_ids=(), omitted_speech_ids=(), **kwargs):
         super().__init__(*args, **kwargs)
         self.speech_ids = set(speech_ids)
-        self.omitted_speech = omitted_speech
+        # Preserve identity, not just counts: the same cue can cross windows,
+        # and another input branch may still expose a previously omitted cue.
+        self.omitted_speech_ids = set(omitted_speech_ids) - self.speech_ids
+
+    @property
+    def omitted_speech(self):
+        return len(self.omitted_speech_ids)
 
 
 def event_bounds(start, end, first_pts, last_pts, speech_boundaries=()):
@@ -69,7 +75,7 @@ def observation_dialogue(value, budget=8192):
 def compact_merge(values, scopes, *, cue_limit=None):
     """Keep bounded merge excerpts; the returned per-window evidence stays intact."""
     records=[]; cited={}; selected_speech=set()
-    original_speech=set().union(*(scope.speech_ids for scope in scopes))
+    original_speech=set().union(*(scope.speech_ids | scope.omitted_speech_ids for scope in scopes))
     for value,scope in zip(values,scopes):
         events=sorted(value['events'],key=lambda e:(e['start_s'],e['end_s']))
         if len(events)>6:
@@ -109,7 +115,7 @@ def compact_merge(values, scopes, *, cue_limit=None):
         records.append(entry)
         cited.update(kept)
     return records,EvidenceScope({i:cited[i] for i in sorted(cited)},
-        speech_ids=selected_speech,omitted_speech=len(original_speech-selected_speech))
+        speech_ids=selected_speech,omitted_speech_ids=original_speech)
 
 
 def shorter_summary(request):
@@ -134,7 +140,8 @@ def ordered_merge_groups(values, scopes, render):
     groups, group, scope = [], [], EvidenceScope()
     for value, stage_scope in zip(values, scopes):
         candidate = group + [value]
-        combined = EvidenceScope({**scope, **stage_scope}, speech_ids=scope.speech_ids | stage_scope.speech_ids)
+        combined = EvidenceScope({**scope, **stage_scope}, speech_ids=scope.speech_ids | stage_scope.speech_ids,
+                                 omitted_speech_ids=scope.omitted_speech_ids | stage_scope.omitted_speech_ids)
         if group and (len(candidate) > 4 or len(render(candidate, combined).encode('utf-8')) > MAX_MERGE_BYTES):
             groups.append((group, scope))
             group, scope = [value], stage_scope
@@ -461,13 +468,17 @@ def run(connection, *, video=None, images=None, fps=24, timestamps_json='', star
     def sparse_scope(value,scope):
         cited={i for e in value['events'] for i in e['evidence_frames']}
         if not cited and scope: cited={min(scope),max(scope)}
-        return EvidenceScope({i:scope[i] for i in sorted(cited)},speech_ids=dialogue_ids(scope))
+        return EvidenceScope({i:scope[i] for i in sorted(cited)},speech_ids=dialogue_ids(scope),
+                             omitted_speech_ids=scope.omitted_speech_ids)
     all_scopes=[]
     merge_queue, merge_values, merge_scopes=[], [], []
     def next_merge_batch():
         nonlocal scopes
-        batch=merge_queue[:MAX_REQUEST_BATCH]
-        del merge_queue[:MAX_REQUEST_BATCH]
+        # A resumable run validates each summary before computing the next.
+        # A later timeout or malformed summary must not discard its siblings.
+        batch_size=1 if journal is not None else MAX_REQUEST_BATCH
+        batch=merge_queue[:batch_size]
+        del merge_queue[:batch_size]
         scopes=[scope for _,scope in batch]
         return [request for request,_ in batch]
     def continuation(answers,status):

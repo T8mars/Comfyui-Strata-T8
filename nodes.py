@@ -793,7 +793,7 @@ class StrataSpeechTranscribe(Base):
             result=speech.prepare(connection,start_s=start,end_s=start+duration,enable_asr=enable_asr,**kwargs)
         if result is None:
             return ('','', '')
-        return ('\n'.join(cue['text'] for cue in result['cues']),json.dumps(result,ensure_ascii=False),speech.srt(result))
+        return ('\n'.join(cue['text'] for cue in result['cues']),json.dumps(result,ensure_ascii=False),speech.srt(result,selected_start_s=start))
 
 
 class StrataControl(Base):

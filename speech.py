@@ -248,12 +248,16 @@ def prepare(connection,*,video=None,audio=None,start_s=0,end_s=None,audio_offset
         return contract.transcript(result)
 
 
-def srt(value):
+def srt(value, *, selected_start_s=0):
+    value=contract.transcript(value)
+    # SRT has no timeline field; exports are always on the input clock.
+    if value['timeline']=='selected_window':
+        value=contract.shift_timeline(value,selected_start_s)
     def stamp(milliseconds):
         hours,remainder=divmod(milliseconds,3600000);minutes,remainder=divmod(remainder,60000);secs,ms=divmod(remainder,1000)
         return f'{hours:02}:{minutes:02}:{secs:02},{ms:03}'
     rows=[]
-    for i,cue in enumerate(contract.transcript(value)['cues'],1):
+    for i,cue in enumerate(value['cues'],1):
         start,end=round(cue['start_s']*1000),round(cue['end_s']*1000)
         # A positive floating-point interval can collapse on SRT's 1 ms
         # grid. Keep a representable interval even at the end of the day.
