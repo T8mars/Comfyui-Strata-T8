@@ -40,14 +40,29 @@ def excerpt(text, limit):
     return text if len(encoded)<=limit else encoded[:limit-3].decode('utf-8','ignore')+'…'
 
 
-def compact_speech_cue(cue):
+def compact_speech_cue(cue, limit=200):
     """Bound the repeated synthesis text without changing the source transcript."""
-    text=excerpt(cue['text'],200)
+    text=excerpt(cue['text'],limit)
     result={key:cue[key] for key in ('id','start_s','end_s','overlap_start_s','overlap_end_s','timing_method')}
     result['text']=text
     if text!=cue['text']:result['excerpt']=True
     if cue.get('requires_review') is True:result['requires_review']=True
     return result
+
+
+def observation_dialogue(value, budget=8192):
+    """Fit the prompt without dropping cue IDs, timestamps or the stored transcript."""
+    encode = lambda row: json.dumps(row, ensure_ascii=False)
+    encoded = encode(value)
+    if len(encoded.encode('utf-8')) <= budget:
+        return encoded
+    for limit in (800, 400, 200, 100, 50, 16):
+        compact = {**value, 'excerpt_note': 'Some utterances are excerpts only; full transcript retained separately.',
+                   'cues': [compact_speech_cue(cue, limit) for cue in value['cues']]}
+        encoded = encode(compact)
+        if len(encoded.encode('utf-8')) <= budget:
+            return encoded
+    raise core.StrataError('Too many timed dialogue cues for one stage; shorten the speech window')
 
 
 def compact_merge(values, scopes):
@@ -145,10 +160,16 @@ def run(connection, *, video=None, images=None, fps=24, timestamps_json='', star
             raise core.StrataError(f'Video {name} exceeds its text budget')
         core.text_unicode(text)
     nodes.request(question, selected, **options)
+    if options['max_tokens'] > 4096:
+        raise core.StrataError('Video output is limited to 4096 tokens per stage')
+    if (video is None) == (images is None):
+        raise core.StrataError('Connect exactly one VIDEO or IMAGE input')
     if sampling_strategy not in ('uniform','adaptive','source') or any(type(v) is not bool for v in (continuity,save_progress,clear_progress)):
         raise core.StrataError('Invalid optional video sampling/progress settings')
     if not isinstance(progress_key,str) or len(progress_key)>128:
         raise core.StrataError('Video progress key must be at most 128 characters')
+    if continuity and frames_per_segment<3:
+        raise core.StrataError('Cross-window continuity requires at least 3 frames per segment')
     journal=None
     if save_progress:
         from .video_progress import Journal,source_fingerprint,fingerprint
@@ -164,10 +185,7 @@ def run(connection, *, video=None, images=None, fps=24, timestamps_json='', star
         key=fingerprint({'profile':connection.profile,'key':progress_key or fingerprint(config)})
         journal=Journal(key,config,clear=clear_progress)
     if continuity:
-        if frames_per_segment<3:raise core.StrataError('Cross-window continuity requires at least 3 frames per segment')
         frames_per_segment-=1
-    if options['max_tokens'] > 4096:
-        raise core.StrataError('Video output is limited to 4096 tokens per stage')
     first_end = start_s + min(frames_per_segment/sampling_fps, duration_s or math.inf)
     def sample(begin, end, *, index=False):
         try:
@@ -204,7 +222,6 @@ def run(connection, *, video=None, images=None, fps=24, timestamps_json='', star
             raise core.StrataError('Invalid indexed source frame count')
     if count > MAX_SEGMENTS:
         raise core.StrataError(f'Video needs {count} segments; select a shorter duration or lower sampling_fps (max {MAX_SEGMENTS} segments)')
-    native_frames = max(indexed_counts) if source_mode else (len(first.frames) if count == 1 else frames_per_segment)
     speech = None
     speech_profile = None
     if enable_asr or timed_transcript.strip():
@@ -272,6 +289,15 @@ def run(connection, *, video=None, images=None, fps=24, timestamps_json='', star
             'empty_windows':list(empty_windows),
             'analysis_completed':next_segment==count and len(initial)==issued_stages,
             'continuous_observation':False}
+    def merge_coverage():
+        result=coverage()
+        gaps=result['empty_windows']
+        # The exact gap list stays in the public coverage. Repeating the full
+        # timeline in each prompt can otherwise exceed the budget on its own.
+        if len(json.dumps(gaps).encode('utf-8'))>3000:
+            result['empty_windows']=gaps[:4]+gaps[-4:]
+            result['empty_window_details_omitted']=len(gaps)-len(result['empty_windows'])
+        return result
     previous_visual=None
     def observation(sampled):
         nonlocal previous_visual
@@ -326,8 +352,7 @@ def run(connection, *, video=None, images=None, fps=24, timestamps_json='', star
             begin=sampled.manifest['coverage'].get('input_window_start_s',sampled.manifest['sampling']['start_s'])
             stop=sampled.manifest['coverage'].get('input_window_end_s',sampled.manifest['sampling']['end_s'])
             dialogue=relevant(speech,begin,stop,selected_start_s=start_s)
-            encoded_dialogue=json.dumps(dialogue,ensure_ascii=False)
-            if len(encoded_dialogue.encode('utf-8'))>8192:raise core.StrataError('Timed dialogue exceeds a visual-stage budget; shorten the speech window')
+            encoded_dialogue=observation_dialogue(dialogue)
             content.append({'type':'text','text':'Timed dialogue evidence:\n'+encoded_dialogue})
             identities={cue['id'] for cue in dialogue['cues']}
         if mode=='native' and chunk:
@@ -372,6 +397,12 @@ def run(connection, *, video=None, images=None, fps=24, timestamps_json='', star
     if next_stage is None:
         raise core.StrataError('Selected video window has no source frames or timed speech evidence')
     first_req, first_scope=next_stage
+    def native_count(req):
+        content=req['messages'][-1]['content']
+        return sum(len(part['frames']) for part in content if part.get('type')=='strata_video') if isinstance(content,list) else 0
+    # Original-PTS mode already knows each window's size. Other strategies
+    # negotiate against the actual frames in each request, not a configured cap.
+    initial_native_frames=max(indexed_counts) if mode=='native' and source_mode else native_count(first_req)
     scopes=[first_scope]
     def parsed(answer,scope):
         value=nodes.validated(answer[0],schema)
@@ -414,7 +445,11 @@ def run(connection, *, video=None, images=None, fps=24, timestamps_json='', star
             initial.extend(values);all_scopes.extend(sparse_scope(v,s) for v,s in zip(values,scopes))
             next_stage=next_observation()
             if next_stage is not None:
-                req,scope=next_stage;scopes=[scope]
+                req,scope=next_stage
+                count=native_count(req)
+                if count and not source_mode:
+                    adapter.native_capability(status,segment_frames=count)
+                scopes=[scope]
                 return [req]
             values=list(initial);scopes=list(all_scopes);phase='merge'
         else:
@@ -439,7 +474,7 @@ def run(connection, *, video=None, images=None, fps=24, timestamps_json='', star
                 timed.append(entry)
             value={'task':task,'question':question,'segments':timed,
                 'evidence_frames':[{'index':i,'timestamp_s':frame['timestamp_s']} for i,frame in scope.items()],
-                'coverage':coverage()}
+                'coverage':merge_coverage()}
             if compact:
                 value['merge_note']='These are excerpts only; full window reports are retained separately. Do not fill gaps.'
             if speech is not None:
@@ -457,8 +492,8 @@ def run(connection, *, video=None, images=None, fps=24, timestamps_json='', star
             merge_queue.append((req,scope))
         return next_merge_batch()
     answers=core.generate_video_pipeline(connection,[first_req],continuation,
-        capability_check=(lambda status: adapter.native_capability(status, segment_frames=native_frames))
-        if mode=='native' else None,shorter_summary=shorter_summary,
+        capability_check=(lambda status: adapter.native_capability(status, segment_frames=initial_native_frames))
+        if initial_native_frames else None,shorter_summary=shorter_summary,
         **({'expected_profile':speech_profile} if speech_profile is not None else {}),
         **({'stage_cache':journal} if journal is not None else {}))
     result={'contract_version':1,'mode':mode,'task':task,'analysis':final[0],'segments':initial,

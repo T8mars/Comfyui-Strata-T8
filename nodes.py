@@ -611,8 +611,7 @@ class StrataVideoAnalyze(Base):
                 stop=(manifest['sampling']['start_s']+evidence[next_offset]['timestamp_s']
                       if next_offset<len(evidence) else manifest['sampling']['end_s'])
                 selected_dialogue=relevant(speech,start,stop,selected_start_s=manifest['sampling']['start_s'])
-                dialogue=json.dumps(selected_dialogue,ensure_ascii=False)
-                if len(dialogue.encode('utf-8'))>8192:raise core.StrataError('Dialogue exceeds its stage budget')
+                dialogue=video_stream.observation_dialogue(selected_dialogue)
                 content.append({'type':'text','text':'Timed dialogue evidence:\n'+dialogue})
                 identities={cue['id'] for cue in selected_dialogue['cues']}
                 for frame in chunk:speech_by_frame[frame['index']]=identities
