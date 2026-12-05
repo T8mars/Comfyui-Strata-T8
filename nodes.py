@@ -642,10 +642,15 @@ class StrataVideoAnalyze(Base):
 
         def parse_answer(answer, scope):
             value = validated(answer[0], schema)
+            speech_boundaries=()
             if speech is not None:
                 allowed=scope.speech_ids
                 if any(identity not in allowed for item in value['dialogue'] for identity in item['cue_ids']):
                     raise StructuredOutputError('Video dialogue cites an unknown or out-of-stage cue')
+                # Match dense analysis: reconcile a nearby known cue on the
+                # input clock, while keeping visual bounds on cited frames.
+                speech_boundaries=tuple(speech_cues[i][k]-manifest['sampling']['start_s']
+                                        for i in allowed for k in ('start_s','end_s'))
             for event in value['events']:
                 ids = event['evidence_frames']
                 if any(index not in scope for index in ids):
@@ -653,7 +658,7 @@ class StrataVideoAnalyze(Base):
                 cited_times = [scope[index]['timestamp_s'] for index in ids]
                 try:
                     event['start_s'],event['end_s'] = video_stream.event_bounds(
-                        event['start_s'],event['end_s'],min(cited_times),max(cited_times))
+                        event['start_s'],event['end_s'],min(cited_times),max(cited_times),speech_boundaries)
                 except StructuredOutputError:
                     raise StructuredOutputError('Video analysis returned an event outside its evidence frames or timestamps') from None
             return value

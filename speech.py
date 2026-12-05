@@ -194,7 +194,17 @@ def prepare(connection,*,video=None,audio=None,start_s=0,end_s=None,audio_offset
         owned_status=manager.ensure(client,check=core.interrupted,
             prepare_check=lambda: core.gpu_handoff(profile) if profile.get('same_gpu') else None) if manager else None
         response=client.request('/v1/asr/settings',check=core.interrupted)
-        settings=response['settings']; capability=response['capabilities']
+        settings=response.get('settings'); capability=response.get('capabilities')
+        if (not isinstance(settings,dict) or not isinstance(capability,dict)
+                or type(capability.get('supported')) is not bool
+                or type(capability.get('expected_device_guard',False)) is not bool
+                or not isinstance(capability.get('missing',[]),list)
+                or any(not isinstance(item,str) for item in capability.get('missing',[]))):
+            raise core.StrataError('Strata ASR settings are incompatible; check your Strata-T8 version and Model Settings')
+        expected_device=capability.get('expected_device_guard',False)
+        device=settings.get('device','cpu')
+        if device not in ('cpu','cuda') or (expected_device and 'device' not in settings):
+            raise core.StrataError('Strata ASR settings are incompatible; check the configured ASR device')
         array,rate,clock=prepared if prepared is not None else extract_video_audio(video,start_s,end_s,settings)
         if array is None:
             return contract.transcript({'contract_version':1,'timeline':'input','status':'no_track','source':'confucius','cues':[],'audio':clock})
@@ -209,14 +219,14 @@ def prepare(connection,*,video=None,audio=None,start_s=0,end_s=None,audio_offset
         if not np.any(selected):
             return contract.transcript({'contract_version':1,'timeline':'input','status':'silence','source':'confucius','cues':[],'audio':clock})
         if not capability.get('supported'):raise core.StrataError('Configure the optional ASR model/runtime in Strata Model Settings: '+', '.join(capability.get('missing',[])))
-        if settings.get('device')=='cuda':
+        if device=='cuda':
             authorize_cuda(profile,client.request('/v1/status',check=core.interrupted),owned_status)
             if profile.get('same_gpu'):asr_gpu_handoff()
         payload=base64.b64encode(wav_bytes(array,rate)).decode('ascii')
         request={'data':payload,'start_s':0,'end_s':(end_s-start_s),
                  'audio_track':0,'channel':channel,'offset_ms':0}
-        if capability.get('expected_device_guard') is True:
-            request['expected_device']=settings['device']
+        if expected_device:
+            request['expected_device']=device
         result=contract.transcript(client.request('/v1/audio/transcribe',request,
                                                   check=core.interrupted,timeout=max(180,(end_s-start_s)*60)))
         # Both service timelines start at this freshly uploaded WAV's zero.

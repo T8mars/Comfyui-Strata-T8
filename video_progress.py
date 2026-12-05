@@ -95,51 +95,68 @@ class Journal:
         self.directory.mkdir(parents=True,exist_ok=True)
         self.path=self.directory/(key+'.json')
         now=time.time()
-        for path in self.directory.glob('*.json'):
-            if not re.fullmatch('[0-9a-f]{64}',path.stem):continue
-            try:
-                if path.is_symlink() or getattr(path,'is_junction',lambda:False)() or not path.is_file():continue
-                info=path.stat()
-                if now-info.st_mtime<=86400 or info.st_size>8*1024**2:continue
-                # File copies can preserve or reset filesystem timestamps.
-                # Only the stored expiry is authoritative for a saved stage.
-                stored=core.json_loads(path.read_text(encoding='utf-8'))
-                if not isinstance(stored,dict) or stored.get('contract_version')!=1:continue
-                expiry=stored.get('expires')
-                if type(expiry) in (int,float) and expiry<=now:
-                    current=path.stat()
-                    # Reading can update atime; only a file/content change
-                    # invalidates the cleanup decision.
-                    identity=lambda st:(st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns)
-                    if identity(current)==identity(info):path.unlink(missing_ok=True)
-            except (OSError,UnicodeError,core.StrataError):
-                continue  # An unavailable old journal must not block unrelated work.
-        if len(list(self.directory.glob('*.json')))>=128 and not self.path.exists():raise core.StrataError('Clear older saved video progress before starting another task')
+        self._reclaim_expired(now, skip_recent=True)
+        if not self.path.exists() and len(list(self.directory.glob('*.json')))>=128:
+            # Copied/restored journals can look new on disk. Only pay for
+            # reading their persisted expiry when storage is under pressure.
+            self._reclaim_expired(now)
+            if len(list(self.directory.glob('*.json')))>=128:
+                raise core.StrataError('Clear older saved video progress before starting another task')
         self.value={'contract_version':1,'config':config,'responses':{},'expires':now+86400}
         if not clear:self._reload(now)
+
+    @staticmethod
+    def _remove_expired(path, info):
+        def identity(entry):
+            return entry.st_dev,entry.st_ino,entry.st_size,entry.st_mtime_ns,entry.st_ctime_ns
+        try:
+            # Do not delete a new snapshot published while parsing the old one.
+            if identity(path.lstat())==identity(info):
+                path.unlink(missing_ok=True)
+        except OSError:
+            pass  # On Windows an open reader can temporarily prevent removal.
+
+    def _reclaim_expired(self, now, *, skip_recent=False):
+        for path in self.directory.glob('*.json'):
+            if path==self.path or not re.fullmatch('[0-9a-f]{64}',path.stem):continue
+            try:
+                info=path.lstat()
+                if (not stat.S_ISREG(info.st_mode) or info.st_size>8*1024**2
+                        or (skip_recent and now-info.st_mtime<=86400)):
+                    continue
+                stored=core.json_loads(path.read_text(encoding='utf-8'))
+                if (not isinstance(stored,dict) or type(stored.get('contract_version')) is not int
+                        or stored['contract_version']!=1 or not isinstance(stored.get('config'),dict)
+                        or not isinstance(stored.get('responses'),dict)):
+                    continue
+                expiry=stored.get('expires')
+                if type(expiry) in (int,float) and expiry<=now:
+                    self._remove_expired(path,info)
+            except (OSError,UnicodeError,core.StrataError):
+                continue  # An unavailable old journal must not block unrelated work.
 
     def _reload(self,now=None):
         now=time.time() if now is None else now
         config=self.value['config']
         self.value={'contract_version':1,'config':config,'responses':{},'expires':now+86400}
-        if self.path.exists():
-            try:
-                if self.path.is_symlink() or self.path.stat().st_size>8*1024**2:raise core.StrataError('Invalid saved video progress')
-                saved=core.json_loads(self.path.read_text(encoding='utf-8'))
-            except FileNotFoundError:
-                return  # A concurrent clear/expiry happened before this snapshot.
-            if (not isinstance(saved,dict) or saved.get('contract_version')!=1
-                    or type(saved.get('expires')) not in (int,float)
-                    or not isinstance(saved.get('responses'),dict)
-                    or len(saved['responses'])>768 or any(not re.fullmatch('[0-9a-f]{64}',k) or not isinstance(v,dict) for k,v in saved['responses'].items())):
-                raise core.StrataError('Invalid saved video response journal')
-            if saved['expires']<=now:
-                # File copies and restores can refresh mtime; the persisted
-                # expiration still bounds reuse to the promised 24 hours.
-                self.path.unlink(missing_ok=True)
-            else:
-                if saved.get('config')!=config:raise core.StrataError('Saved video source or analysis options changed')
-                self.value=saved
+        try:
+            info=self.path.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_size>8*1024**2:
+                raise core.StrataError('Invalid saved video progress')
+            saved=core.json_loads(self.path.read_text(encoding='utf-8'))
+        except FileNotFoundError:
+            return  # A concurrent clear/expiry happened before this snapshot.
+        if (not isinstance(saved,dict) or saved.get('contract_version')!=1
+                or type(saved.get('expires')) not in (int,float)
+                or not isinstance(saved.get('responses'),dict)
+                or len(saved['responses'])>768 or any(not re.fullmatch('[0-9a-f]{64}',k) or not isinstance(v,dict) for k,v in saved['responses'].items())):
+            raise core.StrataError('Invalid saved video response journal')
+        if saved['expires']<=now:
+            # A copied file's fresh mtime cannot revive expired evidence.
+            self._remove_expired(self.path,info)
+        else:
+            if saved.get('config')!=config:raise core.StrataError('Saved video source or analysis options changed')
+            self.value=saved
 
     def validate_profile(self,profile):
         # Called with the actual profile under its lease, before service startup.
@@ -179,16 +196,8 @@ class Journal:
         if len(raw.encode())>128*1024:raise core.StrataError('Video response exceeds the checkpoint budget')
         self.pending[fingerprint(request)]=response
 
-    def commit(self):
-        if not self.pending:return
-        merged={**self.value['responses'],**self.pending}
-        if len(merged)>768:raise core.StrataError('Video checkpoint exceeds the stage limit')
-        value={**self.value,'responses':merged,'expires':time.time()+86400}
-        raw=json.dumps(value,ensure_ascii=False,allow_nan=False).encode()
-        if len(raw)>8*1024**2:raise core.StrataError('Video checkpoint exceeds 8 MiB')
-        # The atomic replacement supersedes this journal's previous bytes.
-        # Counting both versions rejects valid updates near the total quota.
-        occupied=len(raw)
+    def _occupied(self):
+        occupied=0
         for path in self.directory.glob('*.json'):
             if path==self.path:continue
             try:
@@ -196,7 +205,21 @@ class Journal:
             except FileNotFoundError:
                 continue  # A different workflow may have reclaimed an expired record.
             if stat.S_ISREG(info.st_mode):occupied+=info.st_size
-        if occupied>MAX_TOTAL:raise core.StrataError('Local video checkpoint storage is full')
+        return occupied
+
+    def commit(self):
+        if not self.pending:return
+        merged={**self.value['responses'],**self.pending}
+        if len(merged)>768:raise core.StrataError('Video checkpoint exceeds the stage limit')
+        value={**self.value,'responses':merged,'expires':time.time()+86400}
+        raw=json.dumps(value,ensure_ascii=False,allow_nan=False).encode()
+        if len(raw)>8*1024**2:raise core.StrataError('Video checkpoint exceeds 8 MiB')
+        # Replacing this journal supersedes its previous bytes. If storage is
+        # tight, reclaim expired peers even after a copy refreshed their mtime.
+        if self._occupied()+len(raw)>MAX_TOTAL:
+            self._reclaim_expired(time.time())
+            if self._occupied()+len(raw)>MAX_TOTAL:
+                raise core.StrataError('Local video checkpoint storage is full')
         temp=self.path.with_suffix('.'+uuid.uuid4().hex+'.tmp')
         try:
             with temp.open('xb') as stream:stream.write(raw);stream.flush();os.fsync(stream.fileno())
