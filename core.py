@@ -22,6 +22,8 @@ import uuid
 
 HOME = Path(os.environ.get('STRATA_COMFY_HOME') or Path(os.environ.get('LOCALAPPDATA', Path.home()/'.config'))/'Strata-T8-ComfyUI')
 
+MAX_REQUEST_TIMEOUT_S = 86400
+
 
 class StrataError(RuntimeError):
     pass
@@ -224,7 +226,7 @@ def normalize_profile(profile):
     context = profile.get('context', 32768)
     if isinstance(context, bool) or not isinstance(context, int) or not 1024 <= context <= 131072:
         raise StrataError('Context must be an integer between 1024 and 131072')
-    for key, default, low, high in [('timeout_s', 1800, 0, 86400), ('cleanup_timeout_s', 90, 0, 3600),
+    for key, default, low, high in [('timeout_s', 1800, 0, MAX_REQUEST_TIMEOUT_S), ('cleanup_timeout_s', 90, 0, 3600),
                                     ('min_free_vram_mib', 12288, 0, 1048576), ('min_free_ram_gib', 60, 0, 1048576)]:
         value = profile.get(key, default)
         minimum_ok = value >= low if key.startswith('min_free_') and isinstance(value, (int, float)) else isinstance(value, (int, float)) and value > low
@@ -348,8 +350,8 @@ class Client:
         cls = http.client.HTTPSConnection if endpoint.scheme == 'https' else http.client.HTTPConnection
         wait_s = timeout if timeout is not None else self.profile.get('timeout_s', 1800)
         if (isinstance(wait_s, bool) or not isinstance(wait_s, (int, float))
-                or not 0 < wait_s <= 86400 or not math.isfinite(wait_s)):
-            raise StrataError('Request timeout must be finite, above zero and at most 86400 seconds')
+                or not 0 < wait_s <= MAX_REQUEST_TIMEOUT_S or not math.isfinite(wait_s)):
+            raise StrataError(f'Request timeout must be finite, above zero and at most {MAX_REQUEST_TIMEOUT_S} seconds')
         if check:
             check()
         conn = cls(endpoint.hostname, endpoint.port, timeout=min(5, wait_s))

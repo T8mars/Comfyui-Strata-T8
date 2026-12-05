@@ -234,8 +234,11 @@ def prepare(connection,*,video=None,audio=None,start_s=0,end_s=None,audio_offset
                  'audio_track':0,'channel':channel,'offset_ms':0}
         if expected_device:
             request['expected_device']=device
+        # Low-rate mono windows can fit the upload budget even when their
+        # estimated processing time exceeds the HTTP client's supported timeout.
+        timeout=min(core.MAX_REQUEST_TIMEOUT_S,max(180,(end_s-start_s)*60))
         result=contract.transcript(client.request('/v1/audio/transcribe',request,
-                                                  check=core.interrupted,timeout=max(180,(end_s-start_s)*60)))
+                                                  check=core.interrupted,timeout=timeout))
         # Both service timelines start at this freshly uploaded WAV's zero.
         # Normalize before adding input origin so selected_window is not added twice.
         if any(cue['end_s']>end_s-start_s+1e-6 for cue in result['cues']):

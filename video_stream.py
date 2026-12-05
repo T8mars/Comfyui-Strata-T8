@@ -191,7 +191,7 @@ def run(connection, *, video=None, images=None, fps=24, timestamps_json='', star
         if not isinstance(text, str) or len(text.encode('utf-8','surrogatepass')) > limit:
             raise core.StrataError(f'Video {name} exceeds its text budget')
         core.text_unicode(text)
-    nodes.request(question, selected, **options)
+    generation=nodes.request(question, selected, **options)
     if options['max_tokens'] > 4096:
         raise core.StrataError('Video output is limited to 4096 tokens per stage')
     if (video is None) == (images is None):
@@ -254,7 +254,10 @@ def run(connection, *, video=None, images=None, fps=24, timestamps_json='', star
             'duration':duration_s,'sampling_fps':sampling_fps,'task':task,'question':question,'mode':mode,
             'frames':frames_per_segment+int(continuity),'pixels':max_pixels,'transcript':transcript,
             'asr':automatic_speech,'audio_offset':audio_offset_s if active_audio is not None else 0,'timed':timed_transcript,
-            'strategy':sampling_strategy,'continuity':continuity,'generation':options}
+            'strategy':sampling_strategy,'continuity':continuity,
+            # Use only the parameters sent to the model. The UI-only refresh
+            # counter can rerun a node without invalidating verified stages.
+            'generation':{key:value for key,value in generation.items() if key!='messages'}}
         from pathlib import Path
         import hashlib
         config['code']={name:hashlib.sha256(Path(__file__).with_name(name).read_bytes()).hexdigest()
