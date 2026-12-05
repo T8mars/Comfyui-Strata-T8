@@ -98,6 +98,10 @@ def request_payload(body):
 
 def json_loads(text):
     """Reject ambiguous members, non-JSON constants and numbers that overflow float."""
+    # JSON passed as bytes already honours a UTF-8 BOM. Text pasted from
+    # Windows editors (or decoded with utf-8) should use the same rule.
+    if isinstance(text, str):
+        text = text.removeprefix('\ufeff')
     def number(value):
         parsed = float(value)
         if not math.isfinite(parsed):
