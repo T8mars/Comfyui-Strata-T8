@@ -1,3 +1,13 @@
+## Strata-T8 ComfyUI 1.3.4
+
+建议搭配 [Strata-T8 0.2.26-t8.1](https://github.com/T8mars/Strata-T8/releases/tag/v0.2.26-t8.1)。已有 14 个节点 ID、协议 1 与本机连接档案保持兼容。
+
+- 裁切视频后按输入时间轴匹配人工字幕和外接音轨，并保留原片画面时间戳。转录时间修正跨边界时保留有效对白，报告裁剪或丢弃条数。
+- 清除断点前先核对服务能力；断线、取消、配置变化时不会误删已有进度或卸载替换服务中的模型。
+- 改善长视频分段、源帧计数、缓存配额和摘要恢复；反相音轨降混为静音时不启动转录或申请显卡交接。
+
+Windows 本地节点回归 586 项通过，覆盖 CPU 真视频、HTTP 替身和断点边界；本轮未重跑 GPU 模型推理。ZIP 不含模型、Python 或引擎。[安装、模型路径与来源](https://github.com/T8mars/Comfyui-Strata-T8/blob/v1.3.4/README.md#模型与路径)。本次只发布 GitHub Release，不提交 Registry。
+
 ## Strata-T8 ComfyUI 1.3.3
 
 配套 [Strata-T8 0.2.6-t8.2](https://github.com/T8mars/Strata-T8/releases/tag/v0.2.6-t8.2)，保留 14 个节点 ID、协议 1、既有工作流和外置连接档案。
