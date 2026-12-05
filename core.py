@@ -31,6 +31,37 @@ class StructuredServiceError(StrataError):
     pass
 
 
+class _CompletionModelChanged(StrataError):
+    pass
+
+
+def _completion_message(result, request, *, cached=False):
+    if not isinstance(result, dict):
+        raise StrataError('Malformed chat completion: expected a response object')
+    if 'model' in result:
+        actual = result['model']
+        if not isinstance(actual, str) or not actual.strip():
+            raise StrataError('Malformed chat completion: invalid model field')
+        if actual != request['model']:
+            if cached:
+                raise StrataError('Saved chat completion came from a different model; clear saved progress')
+            raise _CompletionModelChanged('Strata replied from a different model after the status check; retry with the current service')
+    choices = result.get('choices')
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict) or not isinstance(choices[0].get('message'), dict):
+        raise StrataError('Malformed chat completion: missing choices/message')
+    choice = choices[0]
+    format_spec = request.get('response_format')
+    # Some protocol-1 adapters omit the termination field. Honour a supplied
+    # reason, as the engine does, without breaking those adapters.
+    if isinstance(format_spec, dict) and format_spec.get('type') in ('json_schema', 'json_object') and 'finish_reason' in choice:
+        finish = choice['finish_reason']
+        if finish == 'length':
+            raise StructuredServiceError('Structured output was incomplete (finish_reason=length); increase the output budget')
+        if finish != 'stop':
+            raise StrataError('Structured model response did not complete normally')
+    return choice['message']
+
+
 def request_payload(body):
     """Match protocol 1 JSON limits before acquiring a model or sending a request."""
     if body is None:
@@ -897,9 +928,12 @@ def _generate(connection, requests, continuation=None, max_followups=32, capabil
                     raise StrataError('Enable the bundled vision encoder in this profile')
                 result = stage_cache.get(request) if stage_cache is not None else None
                 cached = result is not None
-                if not cached:
+                if cached:
+                    message = _completion_message(result, request, cached=True)
+                else:
                     try:
                         result = client.request('/v1/chat/completions', request, check=check)
+                        message = _completion_message(result, request)
                     except StructuredServiceError as error:
                         if shorter_summary is None or 'finish_reason=length)' not in str(error):
                             raise
@@ -910,18 +944,16 @@ def _generate(connection, requests, continuation=None, max_followups=32, capabil
                         retries += 1
                         check()
                         result = client.request('/v1/chat/completions', revised, check=check)
-                choices = result.get('choices')
-                if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict) or not isinstance(choices[0].get('message'), dict):
-                    raise StrataError('Malformed chat completion: missing choices/message')
-                message = choices[0]['message']
-                text = message.get('content') or ''
+                        message = _completion_message(result, request)
+                text = message.get('content')
+                text = '' if text is None else text
                 reasoning = message.get('reasoning_content')
                 reasoning = '' if reasoning is None else reasoning
                 usage = result.get('usage')
                 usage = {} if usage is None else usage
                 if not isinstance(text, str) or not isinstance(reasoning, str) or not isinstance(usage, dict):
                     raise StrataError('Malformed chat completion: text/reasoning/usage types')
-                if not text:
+                if not text.strip():
                     raise StrataError('Model returned no final answer; increase max_tokens or reduce reasoning effort')
                 if stage_cache is not None and not cached:stage_cache.record(request,result)
                 answers.append((text, reasoning, json.dumps(usage, ensure_ascii=False)))
@@ -937,6 +969,11 @@ def _generate(connection, requests, continuation=None, max_followups=32, capabil
                             raise StrataError('Generation pipeline exceeded its follow-up request limit')
                         pending = list(next_stage)
                         stage_start = len(answers)
+        except _CompletionModelChanged:
+            # The reply no longer belongs to the model whose lifecycle was
+            # authorized. Do not send an automatic unload to the replacement.
+            cleanup_required = False
+            raise
         finally:
             if cleanup_required:
                 cleanup(client, profile, manager, baseline)

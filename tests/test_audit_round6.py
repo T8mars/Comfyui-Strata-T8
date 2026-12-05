@@ -292,8 +292,10 @@ class InputAndTypedOutputs(unittest.TestCase):
                                                schema='{"type":"object","required":["ok"]}',repair_attempts=1)
         self.assertEqual(output[0],'{"ok": true}')
         self.assertEqual(requests[0][0]['messages'],[{'role':'user','content':'保留这个原始请求'}])
-        repaired=requests[1][0]['messages'][0]
-        self.assertEqual(repaired['role'],'user');self.assertTrue(repaired['content'].startswith('保留这个原始请求\n'))
+        repaired=requests[1][0]['messages']
+        self.assertEqual([row['role'] for row in repaired],['system','user'])
+        self.assertIn('Return valid JSON only',repaired[0]['content'])
+        self.assertEqual(repaired[1],{'role':'user','content':'保留这个原始请求'})
 
 
 class RawProfilePanel(unittest.TestCase):

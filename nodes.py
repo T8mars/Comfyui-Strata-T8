@@ -318,7 +318,16 @@ class StrataStructured(Base):
             except core.StrataError as error:
                 if attempt == repair_attempts or not isinstance(error, (StructuredOutputError, core.StructuredServiceError)):
                     raise
-                req['messages'][0]['content'] += '\nReturn valid JSON only, matching every required field and its type.'
+                if attempt == 0:
+                    reminder = 'Return valid JSON only, matching every required field and its type.'
+                    messages = [dict(message) for message in req['messages']]
+                    if messages[0]['role'] == 'system':
+                        messages[0]['content'] += '\n' + reminder
+                    else:
+                        messages.insert(0, {'role':'system','content':reminder})
+                    # Derive the retry without rewriting the original prompt or
+                    # appending the same instruction for each repair attempt.
+                    req = dict(req, messages=messages)
         prompts = [shot['prompt'] for shot in value.get('shots', [])] if isinstance(value, dict) and isinstance(value.get('shots'), list) and all(isinstance(s, dict) and isinstance(s.get('prompt'), str) for s in value['shots']) else []
         return json.dumps(value, ensure_ascii=False), prompts, prompts, usage
 
