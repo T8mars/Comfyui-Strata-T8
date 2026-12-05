@@ -1,3 +1,13 @@
+## Strata-T8 ComfyUI 1.3.5
+
+推荐搭配 [Strata-T8 0.2.26-t8.2](https://github.com/T8mars/Strata-T8/releases/tag/v0.2.26-t8.2)。保留原有 14 个节点、协议 1、连接档案和工作流。
+
+- **视频**：修复原帧裁切边界和拼接时标；共享视频缓冲区可由后续节点继续读取。自适应采样按实际结果报告。仅改刷新计数不会丢掉已完成的分段。
+- **语音**：修复长音频请求、多声道选择、短音频裁切和源音轨时标问题。
+- **结构化输出与连接**：兼容 Windows 带 BOM 的 JSON。开启修复时，空白或只有推理的 JSON 回复可按设定重试；明确拒答不重试。加载期间切换服务或模型不再误报成功。
+
+ZIP 不含模型、Python 或引擎。参见[安装、模型来源和路径](https://github.com/T8mars/Comfyui-Strata-T8/blob/v1.3.5/README.md#模型与路径)。本次发布 GitHub Release，不提交 Registry。感谢 Strata、ComfyUI 与各依赖维护者。
+
 ## Strata-T8 ComfyUI 1.3.4
 
 建议搭配 [Strata-T8 0.2.26-t8.1](https://github.com/T8mars/Strata-T8/releases/tag/v0.2.26-t8.1)。已有 14 个节点 ID、协议 1 与本机连接档案保持兼容。

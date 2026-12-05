@@ -6,7 +6,7 @@
 
 **节点与运行包独立发行。** 本仓库不含模型、Python 或推理引擎；[Strata-T8 整合包](https://github.com/T8mars/Strata-T8) 提供 Python、依赖、CUDA/HIP 引擎，VisionReady 另含视觉权重与配置。
 
-节点 **1.3.4** 推荐搭配 [Strata-T8 0.2.26-t8.1](https://github.com/T8mars/Strata-T8/releases/tag/v0.2.26-t8.1)。保留 14 个节点 ID、协议 1 和独立连接档案。此版修正裁切后的字幕与外接音轨对齐、语音校时提示和断点保护。节点与整合包可分别升级。
+节点 **1.3.5** 推荐搭配 [Strata-T8 0.2.26-t8.2](https://github.com/T8mars/Strata-T8/releases/tag/v0.2.26-t8.2)。保留 14 个节点 ID、协议 1 和独立连接档案。两边可分别升级；模型文件仍需另行安装。
 
 ## 安装
 
