@@ -84,6 +84,7 @@ def run(connection, *, video=None, images=None, fps=24, timestamps_json='', star
     count = max(1, math.ceil((end_s-start_s)*sampling_fps/frames_per_segment - 1e-9))
     edges=None
     indexed_count = 0
+    indexed_counts = None
     if source_mode:
         source=first.manifest['source']
         indexed_count = source.get('indexed_frame_count', 0)
@@ -93,9 +94,10 @@ def run(connection, *, video=None, images=None, fps=24, timestamps_json='', star
             any(r<=l for l,r in zip(edges,edges[1:]))):
             raise core.StrataError('Invalid source PTS index')
         count=len(edges)-1
-        if (type(indexed_count) is not int or indexed_count < 0 or
-                max(1,(indexed_count+frames_per_segment-1)//frames_per_segment)!=count or
-                bool(indexed_count)!=bool(first.frames)):
+        indexed_counts = source.get('indexed_window_frame_counts',[0] if count==1 and not first.frames else None)
+        if (type(indexed_count) is not int or indexed_count < 0 or not isinstance(indexed_counts,list) or
+                len(indexed_counts)!=count or any(type(k) is not int or not 0<=k<=frames_per_segment for k in indexed_counts) or
+                sum(indexed_counts)!=indexed_count or indexed_counts[0]!=len(first.frames)):
             raise core.StrataError('Invalid indexed source frame count')
     if count > MAX_SEGMENTS:
         raise core.StrataError(f'Video needs {count} segments; select a shorter duration or lower sampling_fps (max {MAX_SEGMENTS} segments)')
@@ -247,7 +249,7 @@ def run(connection, *, video=None, images=None, fps=24, timestamps_json='', star
             stop=min(end_s,start_s+(next_segment+1)*frames_per_segment/sampling_fps)
             if source_mode:begin,stop=edges[next_segment:next_segment+2]
             sampled=first if next_segment==0 else sample(begin,stop)
-            if source_mode and len(sampled.frames) != min(frames_per_segment,indexed_count-next_segment*frames_per_segment):
+            if source_mode and len(sampled.frames) != indexed_counts[next_segment]:
                 raise core.StrataError('Decoded original-frame count differs from the source index; not filling unseen frames')
             next_segment+=1
             if not sampled.frames:

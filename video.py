@@ -132,7 +132,9 @@ def sample_tensor(images, *, fps, timestamps_json='', start_s=0, end_s=None,
                                                     'input_frame_count': int(images.shape[0]),
                                                     'duration_s': source_duration})
     if edges is not None:
-        result.manifest['source'].update(indexed_window_edges_s=edges,indexed_frame_count=source_count)
+        result.manifest['source'].update(indexed_window_edges_s=edges,indexed_frame_count=source_count,
+            indexed_window_frame_counts=[min(max_frames,source_count-i) for i in range(0,source_count,max_frames)] or [0])
+        result.manifest['sampling']['sampling_strategy']='source'
         result.manifest['coverage']['frame_cap_applied']=False
     if alpha is not None:
         result.manifest['source']['alpha_compositing'] = 'white'
@@ -292,7 +294,7 @@ def list_adapter(video, *, start_s, end_s, sampling_fps, max_frames, max_pixels,
     if sampling_strategy in ('source','source-index'):
         # Preserve cuts and each component's original clock. Never apply a
         # synthetic fps grid to a trimmed/VFR clip or group across a cut.
-        groups=[];total=0;offset=0.;first=None
+        groups=[];counts=[];total=0;offset=0.;first=None
         for i,(component,length) in enumerate(zip(video.videos,durations)):
             check()
             lo,hi=max(start_s,offset),min(stop,offset+length)
@@ -304,8 +306,11 @@ def list_adapter(video, *, start_s, end_s, sampling_fps, max_frames, max_pixels,
                     local=shared().SampledVideo([],e.manifest)
                 source=local.manifest['source']
                 edges=source.get('indexed_window_edges_s',[lo-offset,hi-offset])
-                groups.append(lo);groups.extend(x+offset for x in edges[1:-1])
-                total+=source.get('indexed_frame_count',len(local.frames))
+                inner = source.get('indexed_window_frame_counts',[len(local.frames)])
+                if len(inner) != len(edges)-1:
+                    raise core.StrataError('Original-frame component count does not match its indexed windows')
+                groups.append(lo);groups.extend(x+offset for x in edges[1:-1]);counts.extend(inner)
+                total+=sum(inner)
                 if len(groups)>256:raise core.StrataError('Source selection exceeds 256 windows')
                 if first is None:first=(local,i,lo,offset)
             offset+=length
@@ -322,8 +327,9 @@ def list_adapter(video, *, start_s, end_s, sampling_fps, max_frames, max_pixels,
         except shared().VideoWindowEmpty as e:
             result=shared().SampledVideo([],e.manifest)
         result.manifest['source'].update(kind='video_list',timestamp_basis='composite_media_clock',
-            indexed_window_edges_s=groups,indexed_frame_count=total)
-        result.manifest['coverage']['timestamp_kind']='composite'
+            indexed_window_edges_s=groups,indexed_frame_count=total,indexed_window_frame_counts=counts)
+        result.manifest['sampling']['sampling_strategy']='source'
+        result.manifest['coverage'].update(timestamp_kind='composite',frame_cap_applied=False)
         for f,orig in zip(result.manifest['frames'],local.frames):
             f.update(component_index=i,component_source_timestamp_s=orig.source_timestamp_s)
         if not result.frames:raise shared().VideoWindowEmpty(result.manifest)
@@ -372,7 +378,7 @@ def list_adapter(video, *, start_s, end_s, sampling_fps, max_frames, max_pixels,
 def sample_input(video=None, images=None, *, fps=24, timestamps_json='', start_s=0, end_s=None,
                  sampling_fps=1, max_frames=64, max_pixels=589824, sampling_strategy='uniform'):
     if sampling_strategy not in ('uniform','adaptive','source','source-index'):
-        raise core.StrataError('Sampling strategy must be uniform or adaptive')
+        raise core.StrataError('Sampling strategy must be uniform, adaptive or source')
     fps = number(fps, 'fps', high=240, positive=True)
     sampling_fps = number(sampling_fps, 'sampling_fps', high=30, positive=True)
     if fps < .001 or sampling_fps < .01:

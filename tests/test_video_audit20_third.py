@@ -396,6 +396,26 @@ class VideoDurationEntryPoints(unittest.TestCase):
         self.assertEqual([f['component_source_timestamp_s'] for f in sampled.manifest['frames']], [10., 11., 10., 11.])
         video.shared().validate_manifest(sampled.manifest, 4)
 
+    def test_source_video_list_keeps_partial_windows_on_both_sides_of_a_cut(self):
+        from test_video_stream import DenseVideo
+        first, _ = self.fixture_file()
+        second = type(first)()
+        second.__dict__.update(first.__dict__)
+        value = types.SimpleNamespace(videos=[first, second], complete_audio=None)
+        value.__dict__['_VideoFromList__buffer'] = None
+        client, seen = DenseVideo.client(self, native=True)
+        with mock.patch.object(video, 'official_type', side_effect=lambda x: 'VideoFromList' if x is value else 'VideoFromFile'), \
+                mock.patch.object(core, 'Client', return_value=client), mock.patch.object(core, 'cleanup'):
+            output = nodes.StrataVideoAnalyzeFull().run(self.connection,video=value,duration_s=4,
+                mode='native',sampling_strategy='source',sampling_fps=24,frames_per_segment=16,max_tokens=512)
+        native = [part for req in seen if isinstance(req['messages'][-1]['content'],list)
+                  for part in req['messages'][-1]['content'] if part.get('type')=='strata_video']
+        self.assertEqual([len(p['frames']) for p in native],[16,4,16,4])
+        recorded = json.loads(output['result'][3])
+        self.assertEqual((recorded['sample_count'],recorded['total_segments']),(40,4))
+        pts = [f['source_timestamp_s'] for p in native for f in p['frames']]
+        for i,value in enumerate(pts): self.assertAlmostEqual(value,i/10)
+
     def test_missing_guard_return_fails_before_decode(self):
         value, _ = self.fixture_file()
         with mock.patch.object(video, 'metadata_guard', return_value=None), mock.patch.object(video.shared(), 'sample_video') as decode:
