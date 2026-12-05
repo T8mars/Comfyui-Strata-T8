@@ -564,7 +564,23 @@ class StrataVideoAnalyze(Base):
         schema = copy.deepcopy(VIDEO_SCHEMA)
         if type(enable_asr) is not bool or not isinstance(timed_transcript,str):
             raise core.StrataError('Invalid optional ASR/timed transcript settings')
+        speech_start=manifest['sampling']['start_s']
+        speech_end=manifest['sampling']['end_s']
         if enable_asr or timed_transcript.strip():
+            # Official file samples retain original PTS in sampling metadata,
+            # but subtitles and connected AUDIO use the trimmed VIDEO input clock.
+            coverage=manifest.get('coverage') or {}
+            fields=('input_window_start_s','input_window_end_s')
+            if any(k in coverage for k in fields):
+                input_start,input_end=(video_tools.number(coverage.get(k),k,high=86400) for k in fields)
+                if input_end<=input_start or abs((input_end-input_start)-(speech_end-speech_start))>1e-5:
+                    raise core.StrataError('Video input clock does not match its sampled window')
+                for frame in manifest['frames']:
+                    if 'input_timestamp_s' in frame:
+                        actual=video_tools.number(frame['input_timestamp_s'],'input_timestamp_s',high=86400)
+                        if abs(actual-input_start-frame['timestamp_s'])>1e-5:
+                            raise core.StrataError('Video input clock does not match its sampled frames')
+                speech_start,speech_end=input_start,input_end
             schema['properties']['dialogue'] = {'type':'array','maxItems':64,'items':{
                 'type':'object','additionalProperties':False,'required':['cue_ids','observation'],
                 'properties':{'cue_ids':{'type':'array','minItems':1,'maxItems':16,'uniqueItems':True,
@@ -586,8 +602,8 @@ class StrataVideoAnalyze(Base):
             with core.profile_lock(connection.profile) if automatic_speech else nullcontext():
                 if automatic_speech:
                     speech_profile = core.read_profile(connection.profile)
-                speech = speech_tools.prepare(connection,audio=audio,start_s=manifest['sampling']['start_s'],
-                    end_s=manifest['sampling']['end_s'],audio_offset_s=audio_offset_s,
+                speech = speech_tools.prepare(connection,audio=audio,start_s=speech_start,
+                    end_s=speech_end,audio_offset_s=audio_offset_s,
                     enable_asr=enable_asr,timed_transcript=timed_transcript)
         evidence = manifest['frames']
         instruction = (selected + ' These are sampled frames in chronological order, not continuous full-rate video. '
@@ -604,8 +620,7 @@ class StrataVideoAnalyze(Base):
         speech_by_frame = {}
         if speech is not None:
             from .speech_contract import relevant
-            speech_cues={cue['id']:cue for cue in relevant(speech,manifest['sampling']['start_s'],
-                manifest['sampling']['end_s'],selected_start_s=manifest['sampling']['start_s'])['cues']}
+            speech_cues={cue['id']:cue for cue in relevant(speech,speech_start,speech_end,selected_start_s=speech_start)['cues']}
         def dialogue_ids(scope):
             return set().union(*(speech_by_frame.get(index,set()) for index in scope))
         for offset in range(0, len(encoded), frames_per_segment):
@@ -615,11 +630,10 @@ class StrataVideoAnalyze(Base):
                                                           'frames': chunk, 'transcript': transcript}, ensure_ascii=False)}]
             if speech is not None:
                 from .speech_contract import relevant
-                start=manifest['sampling']['start_s']+(chunk[0]['timestamp_s'] if offset else 0)
+                start=speech_start+(chunk[0]['timestamp_s'] if offset else 0)
                 next_offset=offset+frames_per_segment
-                stop=(manifest['sampling']['start_s']+evidence[next_offset]['timestamp_s']
-                      if next_offset<len(evidence) else manifest['sampling']['end_s'])
-                selected_dialogue=relevant(speech,start,stop,selected_start_s=manifest['sampling']['start_s'])
+                stop=(speech_start+evidence[next_offset]['timestamp_s'] if next_offset<len(evidence) else speech_end)
+                selected_dialogue=relevant(speech,start,stop,selected_start_s=speech_start)
                 dialogue=video_stream.observation_dialogue(selected_dialogue)
                 content.append({'type':'text','text':'Timed dialogue evidence:\n'+dialogue})
                 identities={cue['id'] for cue in selected_dialogue['cues']}
@@ -649,8 +663,7 @@ class StrataVideoAnalyze(Base):
                     raise StructuredOutputError('Video dialogue cites an unknown or out-of-stage cue')
                 # Match dense analysis: reconcile a nearby known cue on the
                 # input clock, while keeping visual bounds on cited frames.
-                speech_boundaries=tuple(speech_cues[i][k]-manifest['sampling']['start_s']
-                                        for i in allowed for k in ('start_s','end_s'))
+                speech_boundaries=tuple(speech_cues[i][k]-speech_start for i in allowed for k in ('start_s','end_s'))
             for event in value['events']:
                 ids = event['evidence_frames']
                 if any(index not in scope for index in ids):

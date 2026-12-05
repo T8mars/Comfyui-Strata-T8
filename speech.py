@@ -243,12 +243,7 @@ def prepare(connection,*,video=None,audio=None,start_s=0,end_s=None,audio_offset
         # correction on the original input clock, so a negative correction is
         # not prematurely clipped at the temporary WAV's zero timestamp.
         origin=start_s+offset_ms/1000
-        shifted=[]
-        for cue in result['cues']:
-            start,end=max(0,cue['start_s']+origin),min(86400,cue['end_s']+origin)
-            if start<end:
-                shifted.append({**cue,'start_s':start,'end_s':end})
-        result['cues']=shifted
+        result=contract.shift_timeline(result,origin)
         result['audio_mapping']=clock
         return contract.transcript(result)
 
