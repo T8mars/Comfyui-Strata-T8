@@ -8,6 +8,7 @@ from contextlib import nullcontext
 from . import core
 
 MAX_SEGMENTS = 256
+DEFAULT_VIDEO_TOKENS = 2048
 MAX_MERGE_BYTES = 12000
 MAX_REQUEST_BATCH = 64
 
@@ -83,7 +84,7 @@ def compact_merge(values, scopes):
 
 def shorter_summary(request):
     spec=request.get('response_format',{}).get('json_schema',{})
-    if spec.get('name')!='video_summary_full':
+    if spec.get('name') not in ('video_summary', 'video_summary_full'):
         return None
     # Keep the same scope, user token limit, response contract, and synthesis
     # question. Do not retry malformed output or generate replacement frames.
@@ -96,6 +97,26 @@ def shorter_summary(request):
         'Do not repeat the time ranges or frame lists in report. Keep dialogue discrepancies that answer the question, '
         'and all other fields minimal. Use empty arrays where no entries are essential. Finish the JSON object.')
     return dict(request,messages=messages)
+
+
+def ordered_merge_groups(values, scopes, render):
+    """Pack ordinary inputs when possible; use disclosed excerpts to make progress."""
+    groups, group, scope = [], [], EvidenceScope()
+    for value, stage_scope in zip(values, scopes):
+        candidate = group + [value]
+        combined = EvidenceScope({**scope, **stage_scope}, speech_ids=scope.speech_ids | stage_scope.speech_ids)
+        if group and (len(candidate) > 4 or len(render(candidate, combined).encode('utf-8')) > MAX_MERGE_BYTES):
+            groups.append((group, scope))
+            group, scope = [value], stage_scope
+        else:
+            group, scope = candidate, combined
+    if group:
+        groups.append((group, scope))
+    compact = (len(groups) > (len(values) + 1) // 2 or
+               any(len(render(group, scope).encode('utf-8')) > MAX_MERGE_BYTES for group, scope in groups))
+    if compact:
+        groups = [compact_merge(values[i:i+2], scopes[i:i+2]) for i in range(0, len(values), 2)]
+    return groups, compact
 
 
 def run(connection, *, video=None, images=None, fps=24, timestamps_json='', start_s=0,
@@ -111,6 +132,7 @@ def run(connection, *, video=None, images=None, fps=24, timestamps_json='', star
         raise core.StrataError('Invalid optional ASR/timed transcript settings')
     options.setdefault('temperature', 0)
     options.setdefault('reasoning_effort', 'none')
+    options.setdefault('max_tokens', DEFAULT_VIDEO_TOKENS)
     if mode not in ('frames', 'native') or type(frames_per_segment) is not int or not 2 <= frames_per_segment <= (8 if mode == 'frames' else 16):
         raise core.StrataError('Use 2–8 frames per segment in frames mode, or 2–16 in native mode')
     duration_s = adapter.number(duration_s, 'duration_s', high=3600)
@@ -144,7 +166,7 @@ def run(connection, *, video=None, images=None, fps=24, timestamps_json='', star
     if continuity:
         if frames_per_segment<3:raise core.StrataError('Cross-window continuity requires at least 3 frames per segment')
         frames_per_segment-=1
-    if options.get('max_tokens',2048) > 4096:
+    if options['max_tokens'] > 4096:
         raise core.StrataError('Video output is limited to 4096 tokens per stage')
     first_end = start_s + min(frames_per_segment/sampling_fps, duration_s or math.inf)
     def sample(begin, end, *, index=False):
@@ -182,6 +204,7 @@ def run(connection, *, video=None, images=None, fps=24, timestamps_json='', star
             raise core.StrataError('Invalid indexed source frame count')
     if count > MAX_SEGMENTS:
         raise core.StrataError(f'Video needs {count} segments; select a shorter duration or lower sampling_fps (max {MAX_SEGMENTS} segments)')
+    native_frames = max(indexed_counts) if source_mode else (len(first.frames) if count == 1 else frames_per_segment)
     speech = None
     speech_profile = None
     if enable_asr or timed_transcript.strip():
@@ -425,22 +448,7 @@ def run(connection, *, video=None, images=None, fps=24, timestamps_json='', star
                 value['speech_evidence']={'status':speech['status'],'timing_precision':speech.get('timing_precision','segment'),
                     'cues':[compact_speech_cue(cue) for cue in cues] if compact else cues}
             return json.dumps(value,ensure_ascii=False)
-        groups=[];group=[];scope=EvidenceScope()
-        for value,stage_scope in zip(values,scopes):
-            stage_scope=sparse_scope(value,stage_scope)
-            candidate=group+[value];candidate_scope=EvidenceScope({**scope,**stage_scope},
-                speech_ids=dialogue_ids(scope)|dialogue_ids(stage_scope))
-            if group and (len(candidate)>4 or len(text(candidate,candidate_scope).encode())>MAX_MERGE_BYTES):
-                groups.append((group,scope));group=[value];scope=EvidenceScope(stage_scope,speech_ids=dialogue_ids(stage_scope))
-            else:group=candidate;scope=candidate_scope
-        if group:groups.append((group,scope))
-        compact=False
-        if (len(groups)>(len(values)+1)//2 or
-                any(len(text(group,scope).encode())>MAX_MERGE_BYTES for group,scope in groups)):
-            # A greedy round can leave oversize singletons or only merge one
-            # pair. Compact enough windows to keep reduction bounded.
-            groups=[compact_merge(values[i:i+2],scopes[i:i+2]) for i in range(0,len(values),2)]
-            compact=True
+        groups, compact = ordered_merge_groups(values, [sparse_scope(v,s) for v,s in zip(values,scopes)], text)
         for group,scope in groups:
             prompt=text(group,scope,compact=compact)
             if len(prompt.encode())>MAX_MERGE_BYTES:raise core.StrataError('Dense video summary exceeds the merge budget')
@@ -449,7 +457,8 @@ def run(connection, *, video=None, images=None, fps=24, timestamps_json='', star
             merge_queue.append((req,scope))
         return next_merge_batch()
     answers=core.generate_video_pipeline(connection,[first_req],continuation,
-        capability_check=adapter.native_capability if mode=='native' else None,shorter_summary=shorter_summary,
+        capability_check=(lambda status: adapter.native_capability(status, segment_frames=native_frames))
+        if mode=='native' else None,shorter_summary=shorter_summary,
         **({'expected_profile':speech_profile} if speech_profile is not None else {}),
         **({'stage_cache':journal} if journal is not None else {}))
     result={'contract_version':1,'mode':mode,'task':task,'analysis':final[0],'segments':initial,

@@ -803,7 +803,8 @@ def generate(connection, requests):
         return _generate(connection, requests)
 
 
-def generate_pipeline(connection, requests, continuation, *, max_followups=32, capability_check=None, expected_profile=None):
+def generate_pipeline(connection, requests, continuation, *, max_followups=32, capability_check=None,
+                      expected_profile=None, shorter_summary=None):
     """Dependent summaries share the original service lease and its single cleanup.
 
     All static image conversion and request validation precede the lease. The callback
@@ -815,14 +816,17 @@ def generate_pipeline(connection, requests, continuation, *, max_followups=32, c
         raise StrataError('Invalid bounded generation pipeline')
     if capability_check is not None and not callable(capability_check):
         raise StrataError('Invalid capability check')
+    if shorter_summary is not None and not callable(shorter_summary):
+        raise StrataError('Invalid shorter summary callback')
     with profile_lock(connection.profile):
         return _generate(connection, requests, continuation, max_followups, capability_check,
-                         expected_profile=expected_profile)
+                         expected_profile=expected_profile, shorter_summary=shorter_summary,
+                         max_summary_retries=max_followups if shorter_summary is not None else 0)
 
 
 def generate_video_pipeline(connection, requests, continuation, *, capability_check=None, stage_cache=None,
                             expected_profile=None, shorter_summary=None):
-    """Opt-in streamed video stages share one lease with a bounded 512-call tail."""
+    """Keep 512 planned followups and at most 256 single-summary recovery calls."""
     validate_requests(requests)
     if not callable(continuation) or (capability_check is not None and not callable(capability_check)):
         raise StrataError('Invalid streaming video pipeline')
@@ -830,11 +834,12 @@ def generate_video_pipeline(connection, requests, continuation, *, capability_ch
         raise StrataError('Invalid shorter summary callback')
     with profile_lock(connection.profile):
         return _generate(connection, requests, continuation, 512, capability_check, stage_cache=stage_cache,
-                         expected_profile=expected_profile, shorter_summary=shorter_summary)
+                         expected_profile=expected_profile, shorter_summary=shorter_summary,
+                         max_summary_retries=256 if shorter_summary is not None else 0)
 
 
 def _generate(connection, requests, continuation=None, max_followups=32, capability_check=None,
-              stage_cache=None, expected_profile=None, shorter_summary=None):
+              stage_cache=None, expected_profile=None, shorter_summary=None, max_summary_retries=0):
     profile = read_profile(connection.profile)
     if expected_profile is not None and profile != expected_profile:
         raise StrataError('Service profile changed after speech preparation; run video analysis again')
@@ -898,7 +903,7 @@ def _generate(connection, requests, continuation=None, max_followups=32, capabil
                         if shorter_summary is None or 'finish_reason=length)' not in str(error):
                             raise
                         revised = shorter_summary(request)
-                        if revised is None or followups+retries>=max_followups:
+                        if revised is None or retries >= max_summary_retries:
                             raise
                         validate_requests([revised])
                         retries += 1
@@ -927,7 +932,7 @@ def _generate(connection, requests, continuation=None, max_followups=32, capabil
                     if next_stage is not None:
                         validate_requests(next_stage)
                         followups += len(next_stage)
-                        if followups+retries > max_followups:
+                        if followups > max_followups:
                             raise StrataError('Generation pipeline exceeded its follow-up request limit')
                         pending = list(next_stage)
                         stage_start = len(answers)

@@ -144,7 +144,7 @@ class VideoAudit20(unittest.TestCase):
                 nodes.StrataVideoAnalyze().run(self.connection, frames, manifest, task='prompt', frames_per_segment=2)
             cleanup.assert_called_once()
 
-    def test_oversize_unicode_reports_fail_merge_bound_and_cleanup(self):
+    def test_oversize_unicode_reports_stay_bounded_and_cleanup(self):
         def response(path, body=None, **kwargs):
             if path == '/v1/chat/completions':
                 return completion(dict(result('界' * 3000), prompt='界' * 3000))
@@ -153,9 +153,13 @@ class VideoAudit20(unittest.TestCase):
         client = mock.Mock()
         client.request.side_effect = response
         with mock.patch.object(core, 'Client', return_value=client), mock.patch.object(core, 'cleanup') as cleanup:
-            with self.assertRaisesRegex(core.StrataError, 'merge budget'):
-                nodes.StrataVideoAnalyze().run(self.connection, frames, manifest, frames_per_segment=2)
+            output = nodes.StrataVideoAnalyze().run(self.connection, frames, manifest, frames_per_segment=2)
             cleanup.assert_called_once()
+        requests = [c.args[1]['messages'][-1]['content'] for c in client.request.call_args_list
+                    if c.args[0] == '/v1/chat/completions' and isinstance(c.args[1]['messages'][-1]['content'], str)]
+        self.assertEqual(len(requests), 1)
+        self.assertLessEqual(len(requests[0].encode('utf-8')), 12_000)
+        self.assertEqual([len(item['prompt']) for item in json.loads(output['result'][1])['segments']], [3000, 3000])
 
     def test_real_local_http_native_prompt_and_single_cleanup(self):
         owner = self

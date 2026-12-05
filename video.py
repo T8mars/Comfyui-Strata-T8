@@ -529,12 +529,19 @@ def frame_measurements(image, content_box=None):
     return result
 
 
-def native_capability(status):
+def native_capability(status, *, segment_frames=None):
     capabilities = status.get('capabilities')
     capability = capabilities.get('video') if isinstance(capabilities, dict) else None
     if (not isinstance(capability, dict) or type(capability.get('contract_version')) is not int or capability['contract_version'] != 1
             or not isinstance(capability.get('modes'), list) or 'native' not in capability['modes']):
         raise core.StrataError('This Strata service does not advertise native video contract 1; select frames mode or upgrade it')
+    limits = capability.get('limits')
+    if segment_frames is not None and isinstance(limits, dict) and 'max_segment_frames' in limits:
+        limit = limits['max_segment_frames']
+        if type(limit) is not int or not 1 <= limit <= MAX_FRAMES:
+            raise core.StrataError('Strata returned an invalid native video segment limit')
+        if segment_frames > limit:
+            raise core.StrataError(f'Strata limits native video to {limit} frames per segment; lower frames_per_segment or increase the service context')
 
 
 def native_part(encoded, frames, manifest):

@@ -521,7 +521,9 @@ class StrataVideoAnalyze(Base):
     def run(self, connection, frames, manifest_json, task='overview', question='', mode='frames',
             frames_per_segment=8, max_pixels=589824, transcript='', enable_asr=False,
             audio=None, audio_offset_s=0, timed_transcript='', **options):
+        from . import video_stream
         selected = preset(task, VIDEO_PRESETS)
+        options.setdefault('max_tokens', video_stream.DEFAULT_VIDEO_TOKENS)
         if mode not in ('frames', 'native'):
             raise core.StrataError('Video mode must be frames or native')
         if type(frames_per_segment) is not int or not 2 <= frames_per_segment <= (8 if mode == 'frames' else 16):
@@ -532,7 +534,7 @@ class StrataVideoAnalyze(Base):
             raise core.StrataError('Video question must be text of at most 4 KiB')
         core.text_unicode(transcript)
         request(question, selected, **options)
-        if 'max_tokens' in options and options['max_tokens'] > 4096:
+        if options['max_tokens'] > 4096:
             raise core.StrataError('Video output is limited to 4096 tokens per stage')
         if not hasattr(frames, 'shape') or len(frames.shape) != 4 or not 1 <= frames.shape[0] <= 64:
             raise core.StrataError('Video analysis requires 1–64 sampled frames')
@@ -627,12 +629,13 @@ class StrataVideoAnalyze(Base):
         initial = []
         final = []
         first_stage = True
-        stage_scopes = [{frame['index']: frame for frame in span} for span in spans]
+        stage_scopes = [video_stream.EvidenceScope({frame['index']: frame for frame in span},
+                        speech_ids=dialogue_ids(frame['index'] for frame in span)) for span in spans]
 
         def parse_answer(answer, scope):
             value = validated(answer[0], schema)
             if speech is not None:
-                allowed=dialogue_ids(scope)
+                allowed=scope.speech_ids
                 if any(identity not in allowed for item in value['dialogue'] for identity in item['cue_ids']):
                     raise StructuredOutputError('Video dialogue cites an unknown or out-of-stage cue')
             for event in value['events']:
@@ -640,9 +643,11 @@ class StrataVideoAnalyze(Base):
                 if any(index not in scope for index in ids):
                     raise StructuredOutputError('Video analysis returned an event outside its evidence frames or timestamps')
                 cited_times = [scope[index]['timestamp_s'] for index in ids]
-                if (event['start_s'] > event['end_s'] or event['start_s'] < min(cited_times) - 1e-6
-                        or event['end_s'] > max(cited_times) + 1e-6):
-                    raise StructuredOutputError('Video analysis returned an event outside its evidence frames or timestamps')
+                try:
+                    event['start_s'],event['end_s'] = video_stream.event_bounds(
+                        event['start_s'],event['end_s'],min(cited_times),max(cited_times))
+                except StructuredOutputError:
+                    raise StructuredOutputError('Video analysis returned an event outside its evidence frames or timestamps') from None
             return value
 
         def continuation(answers, status):
@@ -659,34 +664,24 @@ class StrataVideoAnalyze(Base):
                 final.append(parsed[0])
                 return None
             # A bounded hierarchy fits summaries into the same lease; raw chunk reports stay in the output.
-            def merge_content(values, scope):
+            def merge_content(values, scope, compact=False):
                 content={'task': task, 'question': question, 'segments': values,
                                    'evidence_frames': [{'index': index, 'timestamp_s': frame['timestamp_s']}
                                                        for index, frame in scope.items()],
                                    'coverage': manifest.get('coverage', {})}
+                if compact:
+                    content['merge_note'] = 'These are excerpts only; full window reports are retained separately. Do not fill gaps.'
                 if speech is not None:
+                    cues = [speech_cues[identity] for identity in sorted(scope.speech_ids,
+                            key=lambda identity:(speech_cues[identity]['start_s'],speech_cues[identity]['end_s'],identity))]
                     content['speech_evidence']={'status':speech['status'],'timing_precision':speech.get('timing_precision','segment'),
-                        'cues':[speech_cues[identity] for identity in sorted(dialogue_ids(scope),
-                            key=lambda identity:(speech_cues[identity]['start_s'],speech_cues[identity]['end_s'],identity))]}
+                        'cues':[video_stream.compact_speech_cue(cue) for cue in cues] if compact else cues}
                 return json.dumps(content,ensure_ascii=False)
-            groups, group, group_scope = [], [], {}
-            for value, scope in zip(parsed, stage_scopes):
-                candidate = group + [value]
-                candidate_scope = {**group_scope, **scope}
-                if group and (len(candidate) > 4 or len(merge_content(candidate, candidate_scope).encode('utf-8')) > 12000):
-                    groups.append((group, group_scope))
-                    group, group_scope = [value], dict(scope)
-                else:
-                    group = candidate
-                    group_scope.update(scope)
-            if group:
-                groups.append((group, group_scope))
-            if len(groups) >= len(parsed):
-                raise core.StrataError('Video summaries exceed the 32K-safe merge budget; reduce per-segment output length')
+            groups, compact = video_stream.ordered_merge_groups(parsed, stage_scopes, merge_content)
             requests = []
             for group, scope in groups:
-                text = merge_content(group, scope)
-                if len(text.encode('utf-8')) > 12000:
+                text = merge_content(group, scope, compact=compact)
+                if len(text.encode('utf-8')) > video_stream.MAX_MERGE_BYTES:
                     raise core.StrataError('Video summaries exceed the 32K-safe merge budget; reduce per-segment output length')
                 req = request(text,
                               instruction + ' Merge these segment reports. Preserve evidence IDs and time ranges; do not add new visual facts.', **options)
@@ -696,7 +691,9 @@ class StrataVideoAnalyze(Base):
             return requests
 
         answers = core.generate_pipeline(connection, static, continuation, max_followups=32,
-            capability_check=video_tools.native_capability if mode == 'native' else None,
+            capability_check=(lambda status: video_tools.native_capability(
+                status, segment_frames=min(frames_per_segment, len(evidence)))) if mode == 'native' else None,
+            shorter_summary=video_stream.shorter_summary,
             **({'expected_profile':speech_profile} if speech_profile is not None else {}))
         result = {'contract_version': 1, 'mode': mode, 'task': task, 'analysis': final[0],
                   'segments': initial, 'source': manifest.get('source', {}), 'coverage': manifest.get('coverage', {})}
