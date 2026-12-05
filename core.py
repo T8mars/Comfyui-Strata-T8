@@ -42,6 +42,11 @@ class _ReleaseIdentityChanged(StrataError):
     pass
 
 
+def _expects_json(request):
+    format_spec = request.get('response_format')
+    return isinstance(format_spec, dict) and format_spec.get('type') in ('json_schema', 'json_object')
+
+
 def _completion_message(result, request, *, cached=False):
     if not isinstance(result, dict):
         raise StrataError('Malformed chat completion: expected a response object')
@@ -59,10 +64,9 @@ def _completion_message(result, request, *, cached=False):
     if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict) or not isinstance(choices[0].get('message'), dict):
         raise StrataError('Malformed chat completion: missing choices/message')
     choice = choices[0]
-    format_spec = request.get('response_format')
     # Some protocol-1 adapters omit the termination field. Honour a supplied
     # reason, as the engine does, without breaking those adapters.
-    if isinstance(format_spec, dict) and format_spec.get('type') in ('json_schema', 'json_object') and 'finish_reason' in choice:
+    if _expects_json(request) and 'finish_reason' in choice:
         finish = choice['finish_reason']
         if finish == 'length':
             raise StructuredServiceError('Structured output was incomplete (finish_reason=length); increase the output budget')
@@ -1002,6 +1006,11 @@ def _generate(connection, requests, continuation=None, max_followups=32, capabil
                 if not isinstance(text, str) or not isinstance(reasoning, str) or not isinstance(usage, dict):
                     raise StrataError('Malformed chat completion: text/reasoning/usage types')
                 if not text.strip():
+                    # Blank or reasoning-only structured replies still have
+                    # invalid JSON, which a node's explicit repair may retry.
+                    if (_expects_json(request) and message.get('refusal') in (None, '')
+                            and not message.get('tool_calls')):
+                        raise StructuredServiceError('Structured model returned no final JSON; increase max_tokens or reduce reasoning effort')
                     raise StrataError('Model returned no final answer; increase max_tokens or reduce reasoning effort')
                 if stage_cache is not None and not cached:stage_cache.record(request,result)
                 answers.append((text, reasoning, json.dumps(usage, ensure_ascii=False)))
