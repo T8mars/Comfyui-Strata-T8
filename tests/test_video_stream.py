@@ -143,6 +143,43 @@ class DenseVideo(unittest.TestCase):
                 nodes.StrataVideoAnalyzeFull().run(self.connection,images=fixture.images(240),fps=24,max_tokens=512)
             cleanup.assert_called_once()
 
+    def test_dense_rounded_milliseconds_snap_to_cited_source_bounds(self):
+        for wrong in (False, True):
+            with self.subTest(wrong=wrong):
+                client,_=self.client(native=True)
+                good=client.request.side_effect
+                def rounded(path,body=None,**kwargs):
+                    if path=='/v1/status':return good(path,body,**kwargs)
+                    content=body['messages'][-1]['content']
+                    if isinstance(content,list):
+                        frames=json.loads(content[0]['text'])['frames']
+                        if frames[0]['index']==16:
+                            return fixture.completion(fixture.result(events=[{
+                                'start_s':.667,'end_s':1.293 if wrong else 1.292,
+                                'description':'rounded visual bounds','evidence_frames':[16,31]}]))
+                    return good(path,body,**kwargs)
+                client.request.side_effect=rounded
+                with mock.patch.object(core,'Client',return_value=client),mock.patch.object(core,'cleanup'):
+                    def analyze():
+                        return nodes.StrataVideoAnalyzeFull().run(self.connection,images=fixture.images(32),
+                            fps=24,sampling_strategy='source',mode='native',frames_per_segment=16)
+                    if wrong:
+                        with self.assertRaisesRegex(nodes.StructuredOutputError,'outside its cited evidence'):
+                            analyze()
+                    else:
+                        result=json.loads(analyze()['result'][1])
+                        self.assertEqual(result['segments'][1]['events'][0]['end_s'],31/24)
+
+    def test_known_speech_boundary_cannot_pass_as_visual_time(self):
+        from importlib import import_module
+        event_bounds=import_module(nodes.__package__+'.video_stream').event_bounds
+        first,last=55/24,63/24
+        self.assertEqual(event_bounds(2.28,2.625,first,last,(2.28,3.925)),(first,last))
+        self.assertEqual(event_bounds(first,3.925,first,last,(2.28,3.925)),(first,last))
+        for start,end in ((2.27,2.625),(2.28,2.281),(3.925,2.28)):
+            with self.assertRaisesRegex(nodes.StructuredOutputError,'outside its cited evidence'):
+                event_bounds(start,end,first,last,(2.28,3.925))
+
     def test_observation_scope_is_not_reused_for_complete_video_summary(self):
         client,seen=self.client()
         with mock.patch.object(core,'Client',return_value=client),mock.patch.object(core,'cleanup'):
