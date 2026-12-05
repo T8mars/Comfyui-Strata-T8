@@ -1,6 +1,6 @@
 {
   "repository": "T8mars/Strata-T8",
-  "commit": "de1401d2a7ceb88c954979790b20d1604c10c76f",
+  "commit": "ec17cc084acc79806870b46ed90afc4185573b58",
   "source_working_tree_modified": false,
   "files": {
     "speech_contract.py": {
@@ -10,8 +10,8 @@
     },
     "speech_media.py": {
       "source_path": "serve/asr/media.py",
-      "source_sha256": "dda3d52e2f9ee08a2af9c6ac3597e2a9f5dc959d05de46102bb18feee3ae7ebc",
-      "sha256": "0e15dc662abcf0a9c0cf1f1c35cad24dfae6a2eb443893370f87fa338051133e"
+      "source_sha256": "80a2936ffa7868cb026acf088e9d7ff3b77d914a93d1255e4d21f781a4bbf4df",
+      "sha256": "d54fbef311a1f788d7a17ad5f2308c79504a4f0018c9e672178b78e5a1c76268"
     }
   }
 }

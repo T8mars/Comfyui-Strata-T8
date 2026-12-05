@@ -1073,13 +1073,20 @@ def _control(connection, action, check=interrupted):
         status = None
         try:
             if action == 'load':
-                client.request('/v1/load', {}, check=check)
+                client.request('/v1/load', {'model': authorized['model']}, check=check)
             elif action == 'unload':
                 if cleanup(client, profile, manager, None):
                     return {'service': 'strata', 'stopped': True, 'released': True}
             status = service_status(client.request('/v1/status', timeout=5, check=check))
+            if authorized is not None:
+                identity = _release_identity(authorized)
+                if status['model'] != authorized['model'] or (identity is not None and _release_identity(status) != identity):
+                    # A replacement cannot confirm the old load; don't let
+                    # this operation unload a replacement service either.
+                    authorized = None
+                    raise StrataError('Strata model or service instance changed before load confirmation; retry with the current service')
         finally:
-            if action == 'load' and (profile.get('same_gpu') or status is None) and profile.get('allow_lifecycle'):
+            if authorized is not None and (profile.get('same_gpu') or status is None) and profile.get('allow_lifecycle'):
                 stopped = _cleanup_bound(client, profile, manager, baseline, authorized)
                 if status is not None:
                     if stopped:

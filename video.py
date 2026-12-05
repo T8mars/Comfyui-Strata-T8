@@ -346,8 +346,13 @@ def list_adapter(video, *, start_s, end_s, sampling_fps, max_frames, max_pixels,
             result=shared().SampledVideo([],e.manifest)
         result.manifest['source'].update(kind='video_list',timestamp_basis='composite_media_clock',
             indexed_window_edges_s=groups,indexed_frame_count=total,indexed_window_frame_counts=counts)
-        result.manifest['sampling']['sampling_strategy']='source'
-        result.manifest['coverage'].update(timestamp_kind='composite',frame_cap_applied=False)
+        # The helper supplies a uniform grid even for preselected frames.
+        # Original mode instead reports the retained composite-clock PTS.
+        origin=result.manifest['source']['time_origin_s']
+        actual_targets=[frame.source_timestamp_s-origin for frame in result.frames]
+        result.manifest['sampling'].update(sampling_strategy='source',requested_targets_s=actual_targets)
+        result.manifest['coverage'].update(timestamp_kind='composite',frame_cap_applied=False,
+            sampling_completed=bool(actual_targets) and len(actual_targets)==counts[0])
         for f,orig in zip(result.manifest['frames'],local.frames):
             f.update(component_index=i,component_source_timestamp_s=orig.source_timestamp_s)
         if not result.frames:raise shared().VideoWindowEmpty(result.manifest)
