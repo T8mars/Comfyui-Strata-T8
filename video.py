@@ -259,6 +259,9 @@ def file_adapter(video, *, start_s, end_s, sampling_fps, max_frames, max_pixels,
     if stop <= start_s or stop - start_s > MAX_DURATION:
         raise core.StrataError('Select a nonempty VIDEO window of at most 3600 seconds')
     empty = None
+    # A VIDEO object can share its seekable buffer with other queued nodes.
+    # Sampling may leave PyAV at EOF even if this window was successfully decoded.
+    position = source.tell() if isinstance(source, io.BytesIO) else None
     try:
         result = shared().sample_video(source, start_s=original_start + start_s,
                                    end_s=original_start + stop, sampling_fps=sampling_fps,
@@ -267,6 +270,9 @@ def file_adapter(video, *, start_s, end_s, sampling_fps, max_frames, max_pixels,
     except shared().VideoWindowEmpty as error:
         empty = error
         result = shared().SampledVideo([], error.manifest)
+    finally:
+        if position is not None and not source.closed:
+            source.seek(position)
     edges=result.manifest['source'].get('indexed_window_edges_s')
     if edges:
         edges=[start_s]+[x-original_start for x in edges[1:-1]]+[stop]
@@ -460,8 +466,18 @@ def adaptive_input(**options):
     import copy
     import math
     begin=number(options['start_s'],'start_s',high=86400)
-    scan=sample_input(**{**options,'sampling_fps':min(8,max(2,options['sampling_fps']*4)),
-                         'max_frames':64,'max_pixels':65536})
+    try:
+        scan=sample_input(**{**options,'sampling_fps':min(8,max(2,options['sampling_fps']*4)),
+                             'max_frames':64,'max_pixels':65536})
+    except shared().VideoWindowEmpty as error:
+        # The scan never found a frame to choose. Expose the final adaptive
+        # settings and no targets, rather than the temporary uniform grid.
+        sampling=error.manifest['sampling']
+        sampling.update(max_frames=options['max_frames'],max_pixels=options['max_pixels'],
+            sampling_fps=options['sampling_fps'],requested_targets_s=[],strategy='adaptive',scan_frames=0)
+        error.manifest['coverage']['frame_cap_applied']=math.ceil(
+            (sampling['end_s']-sampling['start_s'])*options['sampling_fps'])>options['max_frames']
+        raise
     stop=scan.manifest['coverage'].get('input_window_end_s',scan.manifest['sampling']['end_s'])
     count=min(options['max_frames'],max(1,math.ceil((stop-begin)*options['sampling_fps'])))
     raw_targets=shared().adaptive_targets(scan,count)
@@ -483,8 +499,10 @@ def adaptive_input(**options):
     manifest['sampling'].update(max_frames=options['max_frames'],max_pixels=options['max_pixels'],
         sampling_fps=options['sampling_fps'],requested_targets_s=raw_targets,strategy='adaptive',scan_frames=len(scan.frames))
     times=[item['source_timestamp_s']-manifest['source']['time_origin_s'] for item in metadata]
+    completed=bool(times) and len(times)==len(raw_targets) and all(
+        math.isclose(actual,target,rel_tol=0,abs_tol=1e-6) for actual,target in zip(times,raw_targets))
     manifest['coverage'].update(sample_count=len(selected),first_sample_s=times[0],last_sample_s=times[-1],
-        max_sample_gap_s=max((b-a for a,b in zip(times,times[1:])),default=0),
+        sampling_completed=completed,max_sample_gap_s=max((b-a for a,b in zip(times,times[1:])),default=0),
         frame_cap_applied=math.ceil((manifest['sampling']['end_s']-manifest['sampling']['start_s'])*options['sampling_fps'])>options['max_frames'])
     return shared().SampledVideo(selected,manifest)
 
