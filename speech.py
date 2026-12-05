@@ -229,9 +229,13 @@ def prepare(connection,*,video=None,audio=None,start_s=0,end_s=None,audio_offset
         if device=='cuda':
             authorize_cuda(profile,client.request('/v1/status',check=core.interrupted),owned_status)
             if profile.get('same_gpu'):asr_gpu_handoff()
-        payload=base64.b64encode(wav_bytes(array,rate)).decode('ascii')
+        # The ASR worker only needs the selected mono track. Keep the
+        # existing mono/stereo wire format; wider WAV layouts are not
+        # consistently interpreted by the receiving audio decoder.
+        wire_audio,wire_channel=(selected[None,:],'mean') if array.shape[0]>2 else (array,channel)
+        payload=base64.b64encode(wav_bytes(wire_audio,rate)).decode('ascii')
         request={'data':payload,'start_s':0,'end_s':(end_s-start_s),
-                 'audio_track':0,'channel':channel,'offset_ms':0}
+                 'audio_track':0,'channel':wire_channel,'offset_ms':0}
         if expected_device:
             request['expected_device']=device
         # Low-rate mono windows can fit the upload budget even when their
