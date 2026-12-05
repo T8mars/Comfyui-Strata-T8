@@ -6,6 +6,7 @@ from pathlib import Path
 import time
 import uuid
 import re
+import stat
 from . import core
 
 MAX_TOTAL = 128 * 1024**2
@@ -172,7 +173,15 @@ class Journal:
         if len(raw)>8*1024**2:raise core.StrataError('Video checkpoint exceeds 8 MiB')
         # The atomic replacement supersedes this journal's previous bytes.
         # Counting both versions rejects valid updates near the total quota.
-        if sum(p.stat().st_size for p in self.directory.glob('*.json') if p!=self.path and not p.is_symlink())+len(raw)>MAX_TOTAL:raise core.StrataError('Local video checkpoint storage is full')
+        occupied=len(raw)
+        for path in self.directory.glob('*.json'):
+            if path==self.path:continue
+            try:
+                info=path.lstat()
+            except FileNotFoundError:
+                continue  # A different workflow may have reclaimed an expired record.
+            if stat.S_ISREG(info.st_mode):occupied+=info.st_size
+        if occupied>MAX_TOTAL:raise core.StrataError('Local video checkpoint storage is full')
         temp=self.path.with_suffix('.'+uuid.uuid4().hex+'.tmp')
         try:
             with temp.open('xb') as stream:stream.write(raw);stream.flush();os.fsync(stream.fileno())

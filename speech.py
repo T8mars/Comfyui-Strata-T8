@@ -99,17 +99,9 @@ def wav_bytes(array,rate):
     return b'RIFF'+struct.pack('<I',36+len(payload))+b'WAVEfmt '+struct.pack('<I',16)+fmt+b'data'+struct.pack('<I',len(payload))+payload
 
 
-def extract_video_audio(video,start,end,settings):
-    from . import video as adapter, speech_media as media
-    import numpy as np
-    kind=adapter.official_type(video)
-    pcm_budget(math.ceil((end-start)*16000-1e-8))
-    if kind=='VideoFromFile':
-        state,_,source=adapter.file_source(video)
-        trim,duration=adapter.file_timing(state,adapter.metadata_guard(source))
-        result=media.extract(source,start_s=trim+start,end_s=min(trim+end,trim+duration),
-                             audio_track=settings.get('audio_track',0),channel=settings.get('channel','mean'),cancel=Cancellation())
-        return result['pcm'],16000,{key:value for key,value in result.items() if key!='pcm'}
+def embedded_video_audio(video,kind,start,end):
+    # These official VIDEO forms already hold a PCM waveform. File-based
+    # sources still need per-service track selection and decode to 16 kHz.
     if kind=='VideoFromComponents':
         state=set(vars(video))
         if state not in ({'_VideoFromComponents__components'},
@@ -127,6 +119,27 @@ def extract_video_audio(video,start,end,settings):
         if video.complete_audio is not None:
             array,rate=waveform_window(video.complete_audio,start,end)
             return array,rate,{'status':'ready','clock':'composite_complete_audio'}
+    return None
+
+
+def extract_video_audio(video,start,end,settings):
+    from . import video as adapter, speech_media as media
+    import numpy as np
+    kind=adapter.official_type(video)
+    embedded=embedded_video_audio(video,kind,start,end)
+    if embedded is not None:return embedded
+    pcm_budget(math.ceil((end-start)*16000-1e-8))
+    if kind=='VideoFromFile':
+        state,_,source=adapter.file_source(video)
+        trim,duration=adapter.file_timing(state,adapter.metadata_guard(source))
+        position=source.tell() if isinstance(source,io.BytesIO) else None
+        try:
+            result=media.extract(source,start_s=trim+start,end_s=min(trim+end,trim+duration),
+                                 audio_track=settings.get('audio_track',0),channel=settings.get('channel','mean'),cancel=Cancellation())
+        finally:
+            if position is not None and not source.closed:source.seek(position)
+        return result['pcm'],16000,{key:value for key,value in result.items() if key!='pcm'}
+    if kind=='VideoFromList':
         count=math.ceil((end-start)*16000-1e-8)
         out=np.zeros(count,dtype=np.float32);offset=0;has_track=False;parts=[]
         for item in video.videos:
@@ -164,15 +177,16 @@ def prepare(connection,*,video=None,audio=None,start_s=0,end_s=None,audio_offset
         start_s=contract.number(start_s,'audio window start');end_s=contract.number(end_s,'audio window end')
     except ValueError as error:raise core.StrataError(str(error)) from error
     if start_s<0 or end_s<=start_s or end_s-start_s>3600 or end_s>86400:raise core.StrataError('Select a bounded speech window within one day')
+    from . import video as adapter
     if audio is not None:
-        from . import video as adapter
         offset=adapter.number(audio_offset_s,'audio_offset_s',low=-86400,high=86400)
         # An explicit waveform needs no service settings to validate. Use
         # its real sample rate/channel count and reject it before any lease.
         array,rate=waveform_window(audio,start_s,end_s,offset)
-        clock={'status':'ready','clock':'provided_audio','audio_offset_s':offset}
+        prepared=(array,rate,{'status':'ready','clock':'provided_audio','audio_offset_s':offset})
     else:
-        pcm_budget(math.ceil((end_s-start_s)*16000-1e-8))
+        prepared=embedded_video_audio(video,adapter.official_type(video),start_s,end_s)
+        if prepared is None:pcm_budget(math.ceil((end_s-start_s)*16000-1e-8))
     core.interrupted()
     profile=core.read_profile(connection.profile);client=core.Client(profile)
     manager=core.Managed(connection.profile,profile) if profile['mode']=='managed' else None
@@ -181,22 +195,26 @@ def prepare(connection,*,video=None,audio=None,start_s=0,end_s=None,audio_offset
             prepare_check=lambda: core.gpu_handoff(profile) if profile.get('same_gpu') else None) if manager else None
         response=client.request('/v1/asr/settings',check=core.interrupted)
         settings=response['settings']; capability=response['capabilities']
-        if audio is None:
-            array,rate,clock=extract_video_audio(video,start_s,end_s,settings)
+        array,rate,clock=prepared if prepared is not None else extract_video_audio(video,start_s,end_s,settings)
         if array is None:
             return contract.transcript({'contract_version':1,'timeline':'input','status':'no_track','source':'confucius','cues':[],'audio':clock})
         import numpy as np
         if array.ndim==1:array=array[None,:]
-        if not np.any(array):
+        # File extraction already applied the selected channel. For supplied
+        # PCM reject missing channels or skip a silent one before any GPU work.
+        channel='mean' if prepared is None else settings.get('channel','mean')
+        if channel not in ('mean','left','right'):raise core.StrataError('Invalid audio channel')
+        if channel=='right' and array.shape[0]<2:raise core.StrataError('Selected right audio channel does not exist')
+        selected=array if channel=='mean' else array[1 if channel=='right' else 0]
+        if not np.any(selected):
             return contract.transcript({'contract_version':1,'timeline':'input','status':'silence','source':'confucius','cues':[],'audio':clock})
         if not capability.get('supported'):raise core.StrataError('Configure the optional ASR model/runtime in Strata Model Settings: '+', '.join(capability.get('missing',[])))
         if settings.get('device')=='cuda':
             authorize_cuda(profile,client.request('/v1/status',check=core.interrupted),owned_status)
             if profile.get('same_gpu'):asr_gpu_handoff()
         payload=base64.b64encode(wav_bytes(array,rate)).decode('ascii')
-        prepared_file = audio is None and clock.get('clock') not in ('component_audio','composite_complete_audio')
         request={'data':payload,'start_s':0,'end_s':(end_s-start_s),
-                 'audio_track':0,'channel':'mean' if prepared_file else settings.get('channel','mean'),'offset_ms':0}
+                 'audio_track':0,'channel':channel,'offset_ms':0}
         if capability.get('expected_device_guard') is True:
             request['expected_device']=settings['device']
         result=contract.transcript(client.request('/v1/audio/transcribe',request,
@@ -235,5 +253,8 @@ def srt(value):
         if start==end:
             if end<86400000:end+=1
             else:start-=1
-        rows.append(f"{i}\n{stamp(start)} --> {stamp(end)}\n{cue['text']}")
+        # A blank line is an SRT block separator, not an intra-cue paragraph.
+        # The structured transcript still retains the original formatting.
+        text='\n'.join(line for line in cue['text'].splitlines() if line.strip())
+        rows.append(f"{i}\n{stamp(start)} --> {stamp(end)}\n{text}")
     return '\n\n'.join(rows)
