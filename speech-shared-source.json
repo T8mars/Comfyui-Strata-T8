@@ -1,17 +1,17 @@
 {
   "repository": "T8mars/Strata-T8",
-  "commit": "ec17cc084acc79806870b46ed90afc4185573b58",
+  "commit": "591e7a54608d24caa70caaafe881b7d92da67c59",
   "source_working_tree_modified": false,
   "files": {
     "speech_contract.py": {
       "source_path": "serve/asr/contract.py",
-      "source_sha256": "6c4640c346051796dce529295d5e23c767cfda57ca8160a23c2c37382e343b7c",
-      "sha256": "6c4640c346051796dce529295d5e23c767cfda57ca8160a23c2c37382e343b7c"
+      "source_sha256": "684c198a075b458554590ec695f85e43d8aade5b9ae2b43e22e934baa3bda324",
+      "sha256": "684c198a075b458554590ec695f85e43d8aade5b9ae2b43e22e934baa3bda324"
     },
     "speech_media.py": {
       "source_path": "serve/asr/media.py",
-      "source_sha256": "80a2936ffa7868cb026acf088e9d7ff3b77d914a93d1255e4d21f781a4bbf4df",
-      "sha256": "d54fbef311a1f788d7a17ad5f2308c79504a4f0018c9e672178b78e5a1c76268"
+      "source_sha256": "d79d8b79d442892aa36a93db6482179980d8063b18d2937b7797b28b35c3866f",
+      "sha256": "ec2d257da6eecd78dbd54748927bcfd8de43f5e5adc65867c44f7b3096d68949"
     }
   }
 }

@@ -1,3 +1,13 @@
+## Strata-T8 ComfyUI 1.3.6
+
+推荐搭配 [Strata-T8 0.2.31-t8.6](https://github.com/T8mars/Strata-T8/releases/latest)，也可连接 0.2.31-t8.5。保留原有 14 个节点 ID、协议 1、连接档案和工作流。无需重新下载模型。
+
+- **视频分段**：修正小数秒边界。相邻片段不再因浮点误差重复采到交界帧，恰好落在分界上的对白也不会出现两次。
+- **字幕与转录**：保留需要复核的标记。时间偏移把所有字幕移出范围时返回无对白；SRT / VTT 两条字幕之间缺少空行时给出明确错误，不再把下一条时间码当正文。
+- **无音轨视频**：按实际片长截断结束时间，拒绝空区间及越过片尾的起点，避免把无效选择误报成无音轨。
+
+安装：解压 ZIP 到 `ComfyUI/custom_nodes/Comfyui-Strata-T8`，只保留一份节点，重启 ComfyUI。已有用户也可在节点目录更新 Git 后重启。ZIP 不含模型、Python 或引擎。详见[安装与模型路径](https://github.com/T8mars/Comfyui-Strata-T8/blob/v1.3.6/README.md#模型与路径)。本次仅发布 GitHub Release，不提交 Registry。
+
 ## Strata-T8 ComfyUI 1.3.5
 
 推荐搭配 [Strata-T8 0.2.26-t8.2](https://github.com/T8mars/Strata-T8/releases/tag/v0.2.26-t8.2)。保留原有 14 个节点、协议 1、连接档案和工作流。
